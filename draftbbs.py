@@ -13,6 +13,7 @@ import email.policy
 import hashlib
 import base64
 import fcntl
+import html as html_module
 import logging
 import mailbox
 import os
@@ -34,30 +35,66 @@ SALT = os.environ.get('BBS_SALT', 'draftbbs2025')
 DEFAULT_BOARDS = ['公告', '水区', '技术', '随机']
 DRAFTS_FOLDER = 'Drafts'
 
-# Reply prefix patterns to strip when detecting board tags
 REPLY_PREFIXES = re.compile(
-    r'^(Re|Re:|RE:|回复|回复:|Fwd|Fwd:|FW:|转发|转发:|Aw:|Sv:|Vs:)\s*',
+    r'^(Re|RE|回复|Fwd|FW|转发|Aw|Sv|Vs)\s*[:：]\s*',
     re.IGNORECASE
 )
 
-# Delete command pattern: first non-blank line
-DELETE_PATTERN = re.compile(
-    r'^\s*/(delete|remove|del|删除)\s*$',
-    re.IGNORECASE | re.MULTILINE
-)
-
-# Board tag in subject: [版面]
 BOARD_TAG_RE = re.compile(r'\[([^\]]+)\]')
+
+
+# ─── HTML to Plain Text ─────────────────────────────────────────────────────
+
+def html_to_text(html_str: str) -> str:
+    """Convert HTML to plain text. Minimal but functional."""
+    text = html_str
+    # Block elements -> newlines
+    text = re.sub(r'<br\s*/?\s*>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</p>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</div>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</li>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</tr>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</blockquote>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'<blockquote[^>]*>', '> ', text, flags=re.IGNORECASE)
+    # Remove all remaining tags
+    text = re.sub(r'<[^>]+>', '', text)
+    # Decode entities
+    text = html_module.unescape(text)
+    # Normalize whitespace per line
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        lines.append(stripped)
+    # Collapse excessive blank lines
+    result = []
+    blank_count = 0
+    for line in lines:
+        if not line:
+            blank_count += 1
+            if blank_count <= 2:
+                result.append('')
+        else:
+            blank_count = 0
+            result.append(line)
+    return '\n'.join(result).strip()
 
 
 # ─── Tripcode / Identity ────────────────────────────────────────────────────
 
 def parse_from_identity(from_str: str) -> tuple[str, Optional[str]]:
-    """Parse 'username#password' from the From header's display name or addr.
-    Returns (username, password) or (raw_name, None)."""
+    """Parse 'username#password' from From header.
+    Handles:
+      username#password
+      "username#password"
+      "username#password" <something@example.com>
+      username#password <something@example.com>
+    Returns (username, password) or (raw_name, None).
+    """
     name, addr = email.utils.parseaddr(from_str)
-    raw = name.strip() if name.strip() else addr.split('@')[0] if addr else from_str
-    raw = raw.strip()
+    # Prefer display name, fall back to local part of address
+    raw = name.strip() if name.strip() else (addr.split('@')[0] if addr else from_str.strip())
+    # Strip surrounding quotes
+    raw = raw.strip().strip('"').strip("'").strip()
     if '#' in raw:
         username, password = raw.split('#', 1)
         return username.strip(), password.strip()
@@ -65,14 +102,12 @@ def parse_from_identity(from_str: str) -> tuple[str, Optional[str]]:
 
 
 def make_tripcode(username: str, password: str) -> str:
-    """Generate tripcode hash: base64(sha256(salt||username||password))[:8]"""
     raw = f"{SALT}||{username}||{password}".encode('utf-8')
     h = hashlib.sha256(raw).digest()
     return base64.b64encode(h).decode('ascii')[:8]
 
 
 def make_display_from(username: str, password: Optional[str]) -> str:
-    """username#pass -> username!ABCD1234 ; no password -> username!anonymous"""
     if password:
         tc = make_tripcode(username, password)
         return f"{username}!{tc}"
@@ -80,9 +115,8 @@ def make_display_from(username: str, password: Optional[str]) -> str:
 
 
 def extract_display_identity(from_str: str) -> Optional[str]:
-    """Extract 'username!HASH' from a processed From header."""
     name, addr = email.utils.parseaddr(from_str)
-    raw = name.strip() if name.strip() else addr.split('@')[0] if addr else from_str
+    raw = name.strip() if name.strip() else (addr.split('@')[0] if addr else from_str.strip())
     raw = raw.strip()
     if '!' in raw:
         return raw
@@ -98,7 +132,6 @@ def generate_message_id() -> str:
 
 
 def strip_reply_prefixes(subject: str) -> str:
-    """Repeatedly strip Re:/回复/etc prefixes."""
     prev = None
     s = subject.strip()
     while s != prev:
@@ -108,7 +141,6 @@ def strip_reply_prefixes(subject: str) -> str:
 
 
 def detect_board(subject: str) -> Optional[str]:
-    """Extract board name from [板块] in subject."""
     clean = strip_reply_prefixes(subject)
     m = BOARD_TAG_RE.search(clean)
     if m:
@@ -117,68 +149,88 @@ def detect_board(subject: str) -> Optional[str]:
 
 
 def get_text_body(msg: email.message.Message) -> str:
-    """Extract first text/plain part."""
+    """Extract text body. Convert HTML to plain text if needed."""
+    text_plain = None
+    text_html = None
+
     if msg.is_multipart():
         for part in msg.walk():
             ct = part.get_content_type()
-            if ct == 'text/plain':
-                payload = part.get_payload(decode=True)
-                if payload:
-                    charset = part.get_content_charset() or 'utf-8'
-                    return payload.decode(charset, errors='replace')
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or 'utf-8'
+            decoded = payload.decode(charset, errors='replace')
+            if ct == 'text/plain' and text_plain is None:
+                text_plain = decoded
+            elif ct == 'text/html' and text_html is None:
+                text_html = decoded
     else:
+        ct = msg.get_content_type()
         payload = msg.get_payload(decode=True)
         if payload:
             charset = msg.get_content_charset() or 'utf-8'
-            return payload.decode(charset, errors='replace')
+            decoded = payload.decode(charset, errors='replace')
+            if ct == 'text/plain':
+                text_plain = decoded
+            elif ct == 'text/html':
+                text_html = decoded
+
+    if text_plain:
+        return text_plain
+    if text_html:
+        return html_to_text(text_html)
     return ''
 
 
+def force_plain_text(msg: email.message.Message) -> email.message.Message:
+    """Ensure message body is plain text. Strip HTML, rebuild as text/plain."""
+    body = get_text_body(msg)
+
+    # Build a new simple message preserving headers
+    new_msg = email.message.Message()
+    # Copy selected headers
+    preserve = ['From', 'Subject', 'Date', 'Message-ID',
+                'In-Reply-To', 'References']
+    for hdr in preserve:
+        val = msg.get(hdr)
+        if val:
+            new_msg[hdr] = val
+
+    new_msg.set_payload(body, charset='utf-8')
+    new_msg.set_type('text/plain')
+    new_msg['Content-Transfer-Encoding'] = '8bit'
+    return new_msg
+
+
 def is_delete_command(body: str) -> bool:
-    """Check if first non-blank line is a delete command."""
     for line in body.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         return bool(re.match(
-            r'^\s*/(delete|remove|del|删除)\s*$',
+            r'^/(delete|remove|del|删除)\s*$',
             stripped, re.IGNORECASE
         ))
     return False
 
 
-def first_nonblank_line(text: str) -> str:
-    for line in text.splitlines():
-        if line.strip():
-            return line.strip()
-    return ''
-
-
 # ─── mbox Manager ───────────────────────────────────────────────────────────
 
 class MboxStore:
-    """Thread-safe mbox store. One mbox file per board/folder."""
-
     def __init__(self, data_dir: str, boards: list[str]):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.boards = list(boards)
-        self._mtimes: dict[str, float] = {}
-        self._caches: dict[str, list[email.message.Message]] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
 
-        # Ensure all board mbox files exist
         for board in self.boards:
             p = self._mbox_path(board)
             if not p.exists():
                 p.touch()
-            self._locks[board] = asyncio.Lock()
 
-        # Also Drafts
         drafts_path = self._mbox_path(DRAFTS_FOLDER)
         if not drafts_path.exists():
             drafts_path.touch()
-        self._locks[DRAFTS_FOLDER] = asyncio.Lock()
 
     def ensure_board(self, board: str):
         if board not in self.boards:
@@ -186,10 +238,8 @@ class MboxStore:
             p = self._mbox_path(board)
             if not p.exists():
                 p.touch()
-            self._locks[board] = asyncio.Lock()
 
     def _mbox_path(self, folder: str) -> Path:
-        # Sanitize
         safe = re.sub(r'[^\w\u4e00-\u9fff\-]', '_', folder)
         return self.data_dir / f"{safe}.mbox"
 
@@ -197,18 +247,11 @@ class MboxStore:
         safe = re.sub(r'[^\w\u4e00-\u9fff\-]', '_', folder)
         return self.data_dir / f".{safe}.lock"
 
-    def _file_lock(self, folder: str):
-        """Return a context manager for filesystem-level flock."""
-        return _FileLock(self._lock_path(folder))
-
     def list_folders(self) -> list[str]:
-        """List all available folders (boards + Drafts)."""
         folders = [DRAFTS_FOLDER] + sorted(self.boards)
         return folders
 
     def read_messages(self, folder: str) -> list[dict]:
-        """Read all messages from a folder's mbox.
-        Returns list of dicts with 'uid', 'msg', 'raw_bytes', 'size'."""
         path = self._mbox_path(folder)
         if not path.exists():
             return []
@@ -232,7 +275,6 @@ class MboxStore:
         return results
 
     def append_message(self, folder: str, msg: email.message.Message):
-        """Append a message to the folder's mbox file."""
         path = self._mbox_path(folder)
         with _FileLock(self._lock_path(folder)):
             mbox = mailbox.mbox(str(path))
@@ -245,7 +287,6 @@ class MboxStore:
                 mbox.close()
 
     def delete_by_message_id(self, folder: str, message_id: str) -> bool:
-        """Delete a message by Message-ID. Returns True if found and deleted."""
         path = self._mbox_path(folder)
         if not path.exists():
             return False
@@ -270,8 +311,6 @@ class MboxStore:
         return found
 
     def find_message_by_id(self, message_id: str) -> Optional[tuple[str, email.message.Message]]:
-        """Search all folders for a message by Message-ID.
-        Returns (folder, msg) or None."""
         for board in self.boards:
             path = self._mbox_path(board)
             if not path.exists():
@@ -281,15 +320,14 @@ class MboxStore:
                 try:
                     for key, msg in mbox.items():
                         if msg.get('Message-ID', '').strip() == message_id.strip():
-                            return (board, msg)
+                            # Return a copy
+                            return (board, email.message_from_bytes(msg.as_bytes()))
                 finally:
                     mbox.close()
         return None
 
 
 class _FileLock:
-    """Simple flock-based file lock context manager."""
-
     def __init__(self, path: Path):
         self.path = path
 
@@ -303,17 +341,70 @@ class _FileLock:
         self.fd.close()
 
 
+# ─── IMAP Protocol Reader ───────────────────────────────────────────────────
+
+class IMAPReader:
+    """Read IMAP commands, handling literals (both sync and LITERAL+)."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader = reader
+        self.writer = writer
+
+    async def read_command(self) -> Optional[tuple[str, bytes]]:
+        """Read one complete IMAP command, including any literal data.
+        Returns (first_line_str, full_data_bytes) or None on EOF.
+
+        Handles:
+          {NNN}   - synchronizing literal (server sends '+' continuation)
+          {NNN+}  - non-synchronizing literal (LITERAL+, no continuation needed)
+        """
+        first_line = await self.reader.readline()
+        if not first_line:
+            return None
+
+        accumulated = first_line
+        line = first_line
+
+        # Keep reading while the current line ends with a literal marker
+        while True:
+            line_str = line.decode('utf-8', errors='replace').rstrip('\r\n')
+            # Check for literal: {NNN} or {NNN+} at end of line
+            m = re.search(r'\{(\d+)(\+?)\}\s*$', line_str)
+            if not m:
+                break
+
+            literal_size = int(m.group(1))
+            is_literal_plus = m.group(2) == '+'
+
+            if not is_literal_plus:
+                # Synchronizing literal: send continuation
+                self.writer.write(b'+ Ready for literal data\r\n')
+                await self.writer.drain()
+
+            # Read the literal data
+            literal_data = await self.reader.readexactly(literal_size)
+            accumulated += literal_data
+
+            # Read the next line after the literal
+            line = await self.reader.readline()
+            if not line:
+                break
+            accumulated += line
+
+        first_line_str = first_line.decode('utf-8', errors='replace').rstrip('\r\n')
+        return (first_line_str, accumulated)
+
+
 # ─── IMAP Protocol Handler ──────────────────────────────────────────────────
 
 class IMAPSession:
-    """Handles one IMAP client connection."""
-
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                  store: MboxStore):
-        self.reader = reader
+        self.raw_reader = reader
         self.writer = writer
+        self.imap_reader = IMAPReader(reader, writer)
         self.store = store
-        self.state = 'NOT_AUTHENTICATED'  # -> AUTHENTICATED -> SELECTED
+        self.state = 'NOT_AUTHENTICATED'
         self.selected_folder: Optional[str] = None
         self._selected_messages: list[dict] = []
         self.peer = writer.get_extra_info('peername')
@@ -323,14 +414,14 @@ class IMAPSession:
         await self.send_untagged('OK', 'Draft BBS ready - save a draft to post!')
         try:
             while True:
-                line = await self.reader.readline()
-                if not line:
+                result = await self.imap_reader.read_command()
+                if result is None:
                     break
-                line_str = line.decode('utf-8', errors='replace').rstrip('\r\n')
-                if not line_str.strip():
+                first_line, full_data = result
+                if not first_line.strip():
                     continue
-                log.debug(f"C: {line_str}")
-                await self.handle_line(line_str)
+                log.debug(f"C: {first_line}")
+                await self.handle_command(first_line, full_data)
         except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
             pass
         finally:
@@ -352,10 +443,8 @@ class IMAPSession:
     async def send_tagged(self, tag: str, resp: str, text: str):
         await self.send(f'{tag} {resp} {text}')
 
-    async def handle_line(self, line: str):
-        # Parse: TAG COMMAND [args...]
-        # Handle literal continuation for APPEND
-        parts = line.split(None, 2)
+    async def handle_command(self, first_line: str, full_data: bytes):
+        parts = first_line.split(None, 2)
         if len(parts) < 2:
             if parts:
                 await self.send_tagged(parts[0], 'BAD', 'Invalid command')
@@ -368,7 +457,7 @@ class IMAPSession:
         handler = getattr(self, f'cmd_{cmd}', None)
         if handler:
             try:
-                await handler(tag, args, line)
+                await handler(tag, args, first_line, full_data)
             except Exception as e:
                 log.exception(f"Error handling {cmd}")
                 await self.send_tagged(tag, 'BAD', f'Internal error: {e}')
@@ -377,55 +466,52 @@ class IMAPSession:
 
     # ─── IMAP Commands ───────────────────────────────────────────────────
 
-    async def cmd_CAPABILITY(self, tag, args, line):
+    async def cmd_CAPABILITY(self, tag, args, line, full_data):
         await self.send_untagged('CAPABILITY',
                                  'IMAP4rev1 LITERAL+ IDLE NAMESPACE')
         await self.send_tagged(tag, 'OK', 'CAPABILITY completed')
 
-    async def cmd_NOOP(self, tag, args, line):
+    async def cmd_NOOP(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'OK', 'NOOP completed')
 
-    async def cmd_LOGOUT(self, tag, args, line):
+    async def cmd_LOGOUT(self, tag, args, line, full_data):
         await self.send_untagged('BYE', 'Draft BBS logging out')
         await self.send_tagged(tag, 'OK', 'LOGOUT completed')
         self.writer.close()
 
-    async def cmd_LOGIN(self, tag, args, line):
-        # Accept any credentials
+    async def cmd_LOGIN(self, tag, args, line, full_data):
         self.state = 'AUTHENTICATED'
         await self.send_tagged(tag, 'OK', 'LOGIN completed. Welcome to Draft BBS!')
 
-    async def cmd_AUTHENTICATE(self, tag, args, line):
-        # Reject AUTHENTICATE, force LOGIN (simpler)
+    async def cmd_AUTHENTICATE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Use LOGIN instead')
 
-    async def cmd_NAMESPACE(self, tag, args, line):
+    async def cmd_NAMESPACE(self, tag, args, line, full_data):
         await self.send('* NAMESPACE (("" "/")) NIL NIL')
         await self.send_tagged(tag, 'OK', 'NAMESPACE completed')
 
-    async def cmd_LIST(self, tag, args, line):
-        # Parse LIST reference mailbox
-        # Typical: LIST "" "*" or LIST "" "%"
+    async def cmd_ID(self, tag, args, line, full_data):
+        await self.send('* ID NIL')
+        await self.send_tagged(tag, 'OK', 'ID completed')
+
+    async def cmd_ENABLE(self, tag, args, line, full_data):
+        await self.send_tagged(tag, 'OK', 'ENABLE completed')
+
+    async def cmd_LIST(self, tag, args, line, full_data):
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
 
-        # Always return all folders
         folders = self.store.list_folders()
         for f in folders:
             if f == DRAFTS_FOLDER:
                 await self.send(f'* LIST (\\Drafts \\NoInferiors) "/" "{f}"')
-            elif f == '公告':
-                await self.send(f'* LIST (\\NoInferiors) "/" "{f}"')
             else:
                 await self.send(f'* LIST (\\NoInferiors) "/" "{f}"')
-
-        # Also advertise INBOX as alias for 公告
         await self.send(f'* LIST (\\NoInferiors) "/" "INBOX"')
         await self.send_tagged(tag, 'OK', 'LIST completed')
 
-    async def cmd_LSUB(self, tag, args, line):
-        # Same as LIST for subscribed
+    async def cmd_LSUB(self, tag, args, line, full_data):
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
@@ -435,18 +521,17 @@ class IMAPSession:
         await self.send(f'* LSUB () "/" "INBOX"')
         await self.send_tagged(tag, 'OK', 'LSUB completed')
 
-    async def cmd_SUBSCRIBE(self, tag, args, line):
+    async def cmd_SUBSCRIBE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'OK', 'SUBSCRIBE completed')
 
-    async def cmd_UNSUBSCRIBE(self, tag, args, line):
+    async def cmd_UNSUBSCRIBE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'OK', 'UNSUBSCRIBE completed')
 
-    async def cmd_STATUS(self, tag, args, line):
+    async def cmd_STATUS(self, tag, args, line, full_data):
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
 
-        # Parse: "foldername" (MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY)
         m = re.match(r'"?([^"]*)"?\s*\(([^)]+)\)', args)
         if not m:
             await self.send_tagged(tag, 'BAD', 'Invalid STATUS arguments')
@@ -454,7 +539,6 @@ class IMAPSession:
 
         folder_name = m.group(1)
         items_str = m.group(2).upper()
-
         folder = self._resolve_folder(folder_name)
         messages = self.store.read_messages(folder)
         count = len(messages)
@@ -469,9 +553,7 @@ class IMAPSession:
         if 'UIDNEXT' in items_str:
             parts.append(f'UIDNEXT {count + 1}')
         if 'UIDVALIDITY' in items_str:
-            mbox_path = self.store._mbox_path(folder)
-            uidval = int(mbox_path.stat().st_mtime) if mbox_path.exists() else 1
-            parts.append(f'UIDVALIDITY {uidval}')
+            parts.append('UIDVALIDITY 1')
 
         await self.send(f'* STATUS "{folder_name}" ({" ".join(parts)})')
         await self.send_tagged(tag, 'OK', 'STATUS completed')
@@ -479,20 +561,18 @@ class IMAPSession:
     def _resolve_folder(self, name: str) -> str:
         if name.upper() == 'INBOX':
             return '公告'
-        # Try direct match
         for f in self.store.list_folders():
             if f == name:
                 return f
-        # Try case insensitive
         for f in self.store.list_folders():
             if f.lower() == name.lower():
                 return f
         return name
 
-    async def cmd_SELECT(self, tag, args, line):
+    async def cmd_SELECT(self, tag, args, line, full_data):
         await self._select_folder(tag, args, readonly=False)
 
-    async def cmd_EXAMINE(self, tag, args, line):
+    async def cmd_EXAMINE(self, tag, args, line, full_data):
         await self._select_folder(tag, args, readonly=True)
 
     async def _select_folder(self, tag, args, readonly=False):
@@ -504,7 +584,6 @@ class IMAPSession:
         folder = self._resolve_folder(folder_name)
 
         if folder != DRAFTS_FOLDER and folder not in self.store.boards:
-            # Auto-create board if someone selects it
             self.store.ensure_board(folder)
 
         self._selected_messages = self.store.read_messages(folder)
@@ -512,50 +591,45 @@ class IMAPSession:
         self.state = 'SELECTED'
 
         count = len(self._selected_messages)
-        mbox_path = self.store._mbox_path(folder)
-        uidval = int(mbox_path.stat().st_mtime) if mbox_path.exists() else 1
 
         await self.send(f'* {count} EXISTS')
         await self.send('* 0 RECENT')
-        await self.send(f'* OK [UIDVALIDITY {uidval}]')
+        await self.send('* OK [UIDVALIDITY 1]')
         await self.send(f'* OK [UIDNEXT {count + 1}]')
         await self.send('* FLAGS (\\Seen)')
-        await self.send('* OK [PERMANENTFLAGS ()]')  # No writable flags
+        await self.send('* OK [PERMANENTFLAGS ()]')
 
         mode = 'READ-ONLY' if readonly else 'READ-WRITE'
         await self.send_tagged(tag, 'OK', f'[{mode}] SELECT completed')
 
-    async def cmd_CLOSE(self, tag, args, line):
+    async def cmd_CLOSE(self, tag, args, line, full_data):
         self.selected_folder = None
         self._selected_messages = []
         self.state = 'AUTHENTICATED'
         await self.send_tagged(tag, 'OK', 'CLOSE completed')
 
-    async def cmd_CHECK(self, tag, args, line):
+    async def cmd_CHECK(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'OK', 'CHECK completed')
 
-    async def cmd_FETCH(self, tag, args, line):
+    async def cmd_FETCH(self, tag, args, line, full_data):
         if self.state != 'SELECTED':
             await self.send_tagged(tag, 'NO', 'No mailbox selected')
             return
 
-        # Refresh messages
         self._selected_messages = self.store.read_messages(self.selected_folder)
 
-        # Parse sequence set and data items
-        m = re.match(r'(\S+)\s+\(?(.*?)\)?\s*$', args)
+        m = re.match(r'(\S+)\s+(.*)', args, re.DOTALL)
         if not m:
             await self.send_tagged(tag, 'BAD', 'Invalid FETCH arguments')
             return
 
         seq_str = m.group(1)
-        items_str = m.group(2)
+        items_str = m.group(2).strip()
 
         indices = self._parse_sequence_set(seq_str, is_uid=False)
         await self._do_fetch(tag, indices, items_str, is_uid=False)
 
-    async def cmd_UID(self, tag, args, line):
-        """Handle UID prefixed commands."""
+    async def cmd_UID(self, tag, args, line, full_data):
         if self.state != 'SELECTED':
             await self.send_tagged(tag, 'NO', 'No mailbox selected')
             return
@@ -570,27 +644,39 @@ class IMAPSession:
 
         if subcmd == 'FETCH':
             self._selected_messages = self.store.read_messages(self.selected_folder)
-            m = re.match(r'(\S+)\s+\(?(.*?)\)?\s*$', subargs)
+            m = re.match(r'(\S+)\s+(.*)', subargs, re.DOTALL)
             if not m:
                 await self.send_tagged(tag, 'BAD', 'Invalid UID FETCH arguments')
                 return
             seq_str = m.group(1)
-            items_str = m.group(2)
+            items_str = m.group(2).strip()
             indices = self._parse_sequence_set(seq_str, is_uid=True)
             await self._do_fetch(tag, indices, items_str, is_uid=True)
         elif subcmd == 'SEARCH':
             self._selected_messages = self.store.read_messages(self.selected_folder)
             await self._do_search(tag, subargs, is_uid=True)
         elif subcmd == 'STORE':
-            # Reject all flag changes
             await self.send_tagged(tag, 'NO', 'Flag changes not permitted')
         elif subcmd == 'COPY':
             await self.send_tagged(tag, 'NO', 'COPY not permitted')
         else:
             await self.send_tagged(tag, 'BAD', f'Unknown UID subcommand {subcmd}')
 
-    async def _do_fetch(self, tag, indices, items_str, is_uid=False):
+    async def _do_fetch(self, tag, indices, items_raw, is_uid=False):
+        """Handle FETCH with various item specifiers."""
+        # Normalize: strip outer parens if present
+        items_str = items_raw.strip()
+        if items_str.startswith('(') and items_str.endswith(')'):
+            items_str = items_str[1:-1]
         items_upper = items_str.upper()
+
+        # Expand macros
+        if items_upper == 'ALL':
+            items_upper = 'FLAGS INTERNALDATE RFC822.SIZE ENVELOPE'
+        elif items_upper == 'FAST':
+            items_upper = 'FLAGS INTERNALDATE RFC822.SIZE'
+        elif items_upper == 'FULL':
+            items_upper = 'FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODY'
 
         for idx in indices:
             if idx < 0 or idx >= len(self._selected_messages):
@@ -601,13 +687,14 @@ class IMAPSession:
             seq = entry['seq']
             uid = entry['uid']
 
-            parts = []
+            resp_parts = []
+            trailing_literal = None  # (key, bytes)
 
             if is_uid or 'UID' in items_upper:
-                parts.append(f'UID {uid}')
+                resp_parts.append(f'UID {uid}')
 
             if 'FLAGS' in items_upper:
-                parts.append('FLAGS (\\Seen)')
+                resp_parts.append('FLAGS (\\Seen)')
 
             if 'INTERNALDATE' in items_upper:
                 date = msg.get('Date', '')
@@ -616,71 +703,89 @@ class IMAPSession:
                     idate = parsed.strftime('%d-%b-%Y %H:%M:%S %z')
                 except Exception:
                     idate = '01-Jan-2025 00:00:00 +0000'
-                parts.append(f'INTERNALDATE "{idate}"')
+                resp_parts.append(f'INTERNALDATE "{idate}"')
 
-            if 'RFC822.SIZE' in items_upper or 'BODY' in items_upper or 'RFC822' in items_upper:
-                parts.append(f'RFC822.SIZE {len(raw)}')
+            if 'RFC822.SIZE' in items_upper:
+                resp_parts.append(f'RFC822.SIZE {len(raw)}')
 
             if 'ENVELOPE' in items_upper:
-                parts.append(f'ENVELOPE {self._make_envelope(msg)}')
+                resp_parts.append(f'ENVELOPE {self._make_envelope(msg)}')
 
-            if re.search(r'BODY\.PEEK\[HEADER\]|BODY\[HEADER\]', items_upper):
-                header_end = raw.find(b'\n\n')
-                if header_end == -1:
-                    header_end = raw.find(b'\r\n\r\n')
-                if header_end == -1:
-                    header_bytes = raw
+            # BODY[HEADER.FIELDS (...)]
+            hf_match = re.search(
+                r'BODY(?:\.PEEK)?\[HEADER\.FIELDS\s*\(([^)]+)\)\]',
+                items_upper
+            )
+            if hf_match:
+                fields = hf_match.group(1).split()
+                header_lines = []
+                for field in fields:
+                    val = msg.get(field, '')
+                    if val:
+                        header_lines.append(f'{field}: {val}')
+                header_str = '\r\n'.join(header_lines) + '\r\n\r\n'
+                header_bytes = header_str.encode('utf-8')
+                # Reconstruct the original field spec for response
+                orig_match = re.search(
+                    r'(BODY(?:\.PEEK)?\[HEADER\.FIELDS\s*\([^)]+\)\])',
+                    items_str, re.IGNORECASE
+                )
+                field_key = orig_match.group(1) if orig_match else f'BODY[HEADER.FIELDS ({hf_match.group(1)})]'
+                # Remove .PEEK from response key
+                field_key = field_key.replace('.PEEK', '')
+                trailing_literal = (field_key, header_bytes)
+
+            # BODY[HEADER]
+            elif re.search(r'BODY(?:\.PEEK)?\[HEADER\]', items_upper):
+                raw_str = raw.decode('utf-8', errors='replace')
+                # Find header/body separator
+                sep_idx = raw.find(b'\r\n\r\n')
+                if sep_idx == -1:
+                    sep_idx = raw.find(b'\n\n')
+                if sep_idx >= 0:
+                    header_bytes = raw[:sep_idx + 2]  # include separator
                 else:
-                    header_bytes = raw[:header_end + 2]
-                parts.append(f'BODY[HEADER] {{{len(header_bytes)}}}\r\n'.encode().decode('ascii', errors='replace'))
-                await self.send(f'* {seq} FETCH ({" ".join(parts[:-1])} '
-                                f'BODY[HEADER] {{{len(header_bytes)}}}')
-                await self.send_bytes(header_bytes)
-                await self.send(')')
-                continue
+                    header_bytes = raw
+                trailing_literal = ('BODY[HEADER]', header_bytes)
 
-            if re.search(r'BODY\.PEEK\[HEADER\.FIELDS', items_upper) or \
-               re.search(r'BODY\[HEADER\.FIELDS', items_upper):
-                # Extract requested fields
-                fm = re.search(r'HEADER\.FIELDS\s*\(([^)]+)\)', items_upper)
-                if fm:
-                    fields = fm.group(1).split()
-                    header_lines = []
-                    for field in fields:
-                        val = msg.get(field, '')
-                        if val:
-                            header_lines.append(f'{field}: {val}')
-                    header_str = '\r\n'.join(header_lines) + '\r\n\r\n'
-                    header_bytes = header_str.encode('utf-8')
-                    field_spec = f'HEADER.FIELDS ({fm.group(1)})'
-                    await self.send(f'* {seq} FETCH ({" ".join(parts)} '
-                                    f'BODY[{field_spec}] {{{len(header_bytes)}}}')
-                    await self.send_bytes(header_bytes)
-                    await self.send(')')
-                    continue
-
-            if re.search(r'BODY\.PEEK\[\]|BODY\[\]|RFC822(?!\.)', items_upper):
+            # BODY[] or BODY.PEEK[] or RFC822
+            elif re.search(r'BODY(?:\.PEEK)?\[\]', items_upper) or \
+                 re.search(r'\bRFC822\b(?!\.)', items_upper):
                 key = 'BODY[]' if 'BODY' in items_upper else 'RFC822'
-                await self.send(f'* {seq} FETCH ({" ".join(parts)} '
-                                f'{key} {{{len(raw)}}}')
-                await self.send_bytes(raw)
+                trailing_literal = (key, raw)
+
+            # BODY[TEXT]
+            elif re.search(r'BODY(?:\.PEEK)?\[TEXT\]', items_upper):
+                sep_idx = raw.find(b'\r\n\r\n')
+                if sep_idx == -1:
+                    sep_idx = raw.find(b'\n\n')
+                if sep_idx >= 0:
+                    text_bytes = raw[sep_idx + 4:]  # skip separator
+                else:
+                    text_bytes = b''
+                trailing_literal = ('BODY[TEXT]', text_bytes)
+
+            if 'BODYSTRUCTURE' in items_upper:
+                resp_parts.append(f'BODYSTRUCTURE {self._make_bodystructure(msg)}')
+            elif re.search(r'\bBODY\b(?![\.\[])', items_upper) and not trailing_literal:
+                resp_parts.append(f'BODY {self._make_bodystructure(msg)}')
+
+            # Send response
+            if trailing_literal:
+                key, data = trailing_literal
+                parts_str = ' '.join(resp_parts)
+                if parts_str:
+                    parts_str += ' '
+                line = f'* {seq} FETCH ({parts_str}{key} {{{len(data)}}}\r\n'
+                await self.send_bytes(line.encode('utf-8'))
+                await self.send_bytes(data)
                 await self.send(')')
-                continue
-
-            if 'BODYSTRUCTURE' in items_upper or \
-               (re.search(r'\bBODY\b', items_upper) and
-                not re.search(r'BODY[\.\[]', items_upper)):
-                bs = self._make_bodystructure(msg)
-                key = 'BODYSTRUCTURE' if 'BODYSTRUCTURE' in items_upper else 'BODY'
-                parts.append(f'{key} {bs}')
-
-            if parts:
-                await self.send(f'* {seq} FETCH ({" ".join(parts)})')
+            elif resp_parts:
+                await self.send(f'* {seq} FETCH ({" ".join(resp_parts)})')
 
         await self.send_tagged(tag, 'OK', 'FETCH completed')
 
     def _make_envelope(self, msg):
-        """Build a minimal IMAP ENVELOPE response."""
         def q(s):
             if s is None:
                 return 'NIL'
@@ -689,56 +794,60 @@ class IMAPSession:
 
         date = q(msg.get('Date', ''))
         subject = q(msg.get('Subject', ''))
-        from_h = q(msg.get('From', ''))
-        to_h = q(msg.get('To', ''))
         mid = q(msg.get('Message-ID', ''))
         irt = q(msg.get('In-Reply-To', ''))
-        refs = q(msg.get('References', ''))
 
-        # Simplified: just put display strings, not full address structures
-        def addr_list(header_val):
-            if not header_val or header_val == 'NIL':
+        def addr_list(val):
+            if not val:
                 return 'NIL'
-            name, addr = email.utils.parseaddr(
-                header_val.strip('"') if header_val.startswith('"') else header_val
-            )
+            name, addr = email.utils.parseaddr(val)
+            if not addr:
+                addr = 'unknown@draftbbs'
             local = addr.split('@')[0] if '@' in addr else addr
             domain = addr.split('@')[1] if '@' in addr else 'draftbbs'
             return f'(({q(name)} NIL {q(local)} {q(domain)}))'
 
         from_l = addr_list(msg.get('From', ''))
-        sender_l = from_l
-        reply_to_l = from_l
         to_l = addr_list(msg.get('To', ''))
-        cc_l = 'NIL'
-        bcc_l = 'NIL'
 
-        return (f'({date} {subject} {from_l} {sender_l} {reply_to_l} '
-                f'{to_l} {cc_l} {bcc_l} {irt} {mid})')
+        return (f'({date} {subject} {from_l} {from_l} {from_l} '
+                f'{to_l} NIL NIL {irt} {mid})')
 
     def _make_bodystructure(self, msg):
-        """Minimal BODYSTRUCTURE."""
         ct = msg.get_content_type() or 'text/plain'
         maintype, subtype = ct.split('/', 1) if '/' in ct else (ct, 'plain')
         charset = msg.get_content_charset() or 'utf-8'
-        size = len(msg.get_payload(decode=True) or b'')
-        lines = len((msg.get_payload(decode=True) or b'').split(b'\n'))
-        return f'("{maintype}" "{subtype}" ("charset" "{charset}") NIL NIL "7bit" {size} {lines})'
+        payload = msg.get_payload(decode=True) or b''
+        size = len(payload)
+        lines = len(payload.split(b'\n'))
+        return f'("{maintype}" "{subtype}" ("charset" "{charset}") NIL NIL "8bit" {size} {lines})'
 
     async def _do_search(self, tag, criteria, is_uid=False):
-        """Minimal SEARCH: return all messages."""
+        """Minimal SEARCH implementation."""
         msgs = self._selected_messages
+        criteria_upper = criteria.upper().strip()
+
         results = []
-        for entry in msgs:
-            results.append(str(entry['uid'] if is_uid else entry['seq']))
+
+        # Parse basic criteria
+        if 'ALL' in criteria_upper or not criteria_upper:
+            results = [e['uid'] if is_uid else e['seq'] for e in msgs]
+        else:
+            # Try to handle common search keys minimally
+            for entry in msgs:
+                match = True
+                # Very basic: just return all for now
+                # TODO: implement HEADER, SUBJECT, FROM etc.
+                if match:
+                    results.append(entry['uid'] if is_uid else entry['seq'])
+
         if results:
-            await self.send(f'* SEARCH {" ".join(results)}')
+            await self.send(f'* SEARCH {" ".join(str(r) for r in results)}')
         else:
             await self.send('* SEARCH')
         await self.send_tagged(tag, 'OK', 'SEARCH completed')
 
     def _parse_sequence_set(self, seq_str: str, is_uid=False) -> list[int]:
-        """Parse IMAP sequence set like '1:*', '1,3,5', '1:3' into 0-based indices."""
         total = len(self._selected_messages)
         if total == 0:
             return []
@@ -754,7 +863,6 @@ class IMAPSession:
                     start, end = end, start
                 for i in range(start, end + 1):
                     if is_uid:
-                        # UID matches directly
                         for j, e in enumerate(self._selected_messages):
                             if e['uid'] == i:
                                 indices.add(j)
@@ -772,116 +880,117 @@ class IMAPSession:
                         indices.add(n - 1)
         return sorted(indices)
 
-    async def cmd_SEARCH(self, tag, args, line):
+    async def cmd_SEARCH(self, tag, args, line, full_data):
         if self.state != 'SELECTED':
             await self.send_tagged(tag, 'NO', 'No mailbox selected')
             return
         self._selected_messages = self.store.read_messages(self.selected_folder)
         await self._do_search(tag, args, is_uid=False)
 
-    async def cmd_APPEND(self, tag, args, line):
-        """Handle APPEND - this is how drafts (posts) arrive."""
+    async def cmd_APPEND(self, tag, args, line, full_data):
+        """Handle APPEND - this is how drafts (posts) arrive.
+        The literal has already been read by IMAPReader."""
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
 
-        # Parse: "folder" (\flags) {size}
-        # or: "folder" {size}
-        m = re.match(r'"?([^"]*)"?\s*(?:\([^)]*\)\s*)?(?:"[^"]*"\s*)?\{(\d+)\}', args)
+        # Parse folder name from the first line
+        m = re.match(r'"?([^"]*)"?\s*', args)
         if not m:
-            # Try without literal - shouldn't happen normally
             await self.send_tagged(tag, 'BAD', 'Invalid APPEND arguments')
             return
 
         target_folder_raw = m.group(1)
-        literal_size = int(m.group(2))
 
-        # Send continuation
-        await self.send('+ Ready for literal data')
+        # Extract message data from full_data:
+        # full_data = first_line + literal_data + trailing_line
+        # Find the literal marker in the first line to know where data starts
+        first_line_bytes = (line + '\r\n').encode('utf-8')
+        remaining = full_data[len(first_line_bytes):]
 
-        # Read literal
-        msg_data = await self.reader.readexactly(literal_size)
-        # Read trailing CRLF
-        await self.reader.readline()
+        # remaining might have a trailing \r\n from after the literal
+        # Strip one trailing CRLF
+        msg_data = remaining
+        if msg_data.endswith(b'\r\n'):
+            msg_data = msg_data[:-2]
 
-        # Process the message
+        if not msg_data:
+            await self.send_tagged(tag, 'BAD', 'Empty message')
+            return
+
         await self._process_incoming(tag, target_folder_raw, msg_data)
 
-    async def cmd_IDLE(self, tag, args, line):
-        """Minimal IDLE support."""
+    async def cmd_IDLE(self, tag, args, line, full_data):
         await self.send('+ idling')
-        # Wait for DONE
         while True:
-            data = await self.reader.readline()
+            data = await self.raw_reader.readline()
             if not data:
                 return
             if data.strip().upper() == b'DONE':
                 break
         await self.send_tagged(tag, 'OK', 'IDLE terminated')
 
-    async def cmd_STORE(self, tag, args, line):
-        """Reject all flag changes."""
+    async def cmd_STORE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Flag changes not permitted on this BBS')
 
-    async def cmd_EXPUNGE(self, tag, args, line):
+    async def cmd_EXPUNGE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Direct deletion not permitted. Use /delete command.')
 
-    async def cmd_COPY(self, tag, args, line):
+    async def cmd_COPY(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'COPY not permitted')
 
-    async def cmd_MOVE(self, tag, args, line):
+    async def cmd_MOVE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'MOVE not permitted')
 
-    async def cmd_CREATE(self, tag, args, line):
+    async def cmd_CREATE(self, tag, args, line, full_data):
         folder = args.strip().strip('"')
         self.store.ensure_board(folder)
         await self.send_tagged(tag, 'OK', f'Board "{folder}" created')
 
-    async def cmd_DELETE(self, tag, args, line):
+    async def cmd_DELETE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Folder deletion not permitted')
 
-    async def cmd_RENAME(self, tag, args, line):
+    async def cmd_RENAME(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Folder rename not permitted')
 
     # ─── Message Processing Logic ────────────────────────────────────────
 
     async def _process_incoming(self, tag, target_folder_raw, msg_data: bytes):
-        """Process an APPENDed draft message.
-
-        This is the heart of the BBS logic:
-        1. Parse From for identity
-        2. Rewrite From to tripcode form
-        3. Detect board from Subject
-        4. Check if it's a delete command
-        5. Route to appropriate mbox
-        """
+        """Process an APPENDed draft message."""
         try:
-            msg = email.message_from_bytes(msg_data,
-                                           policy=email.policy.compat32)
+            msg = email.message_from_bytes(msg_data, policy=email.policy.compat32)
         except Exception as e:
             await self.send_tagged(tag, 'BAD', f'Invalid message: {e}')
             return
 
-        # ── Parse identity ──
+        # Parse identity from From
         from_raw = msg.get('From', 'anonymous')
         username, password = parse_from_identity(from_raw)
         display_from = make_display_from(username, password)
 
-        # ── Detect board from Subject ──
+        # Detect board from Subject
         subject = msg.get('Subject', '')
+        # Decode encoded subject
+        decoded_parts = email.header.decode_header(subject)
+        decoded_subject = ''
+        for part, charset in decoded_parts:
+            if isinstance(part, bytes):
+                decoded_subject += part.decode(charset or 'utf-8', errors='replace')
+            else:
+                decoded_subject += part
+        subject = decoded_subject
+
         board = detect_board(subject)
 
         if not board:
-            # No board tag found - reject or default
             await self.send_tagged(tag, 'NO',
-                                   'No board tag [版面] found in Subject. '
+                                   'No board tag found in Subject. '
                                    'Use e.g. [水区] in your subject.')
             return
 
-        # Ensure board exists
         self.store.ensure_board(board)
 
-        # ── Check for delete command ──
+        # Force to plain text and get body
         body = get_text_body(msg)
 
         if is_delete_command(body):
@@ -890,25 +999,30 @@ class IMAPSession:
             return
 
         # ── Normal post or reply ──
+        # Rebuild as clean plain-text message
+        new_msg = force_plain_text(msg)
 
-        # Rewrite From
-        del msg['From']
-        msg['From'] = display_from
+        # Overwrite From with tripcode
+        del new_msg['From']
+        new_msg.replace_header('From', display_from) if 'From' in new_msg else None
+        if 'From' not in new_msg:
+            new_msg['From'] = display_from
 
-        # Rewrite Message-ID (privacy: don't leak client's ID)
-        if 'Message-ID' in msg:
-            del msg['Message-ID']
-        msg['Message-ID'] = generate_message_id()
+        # Replace Message-ID for privacy
+        if 'Message-ID' in new_msg:
+            del new_msg['Message-ID']
+        new_msg['Message-ID'] = generate_message_id()
 
-        # Ensure Date
-        if not msg.get('Date'):
-            msg['Date'] = email.utils.formatdate(localtime=True)
+        if not new_msg.get('Date'):
+            new_msg['Date'] = email.utils.formatdate(localtime=True)
 
-        # Preserve In-Reply-To and References for threading
-        # (These should already be set by the client's "Reply")
+        # Remove privacy-leaking headers
+        for hdr in ['X-Mozilla-Draft-Info', 'X-Identity-Key', 'Fcc',
+                     'User-Agent', 'X-Mailer']:
+            if hdr in new_msg:
+                del new_msg[hdr]
 
-        # Append to board mbox
-        self.store.append_message(board, msg)
+        self.store.append_message(board, new_msg)
 
         log.info(f"POST by {display_from} to [{board}]: {subject}")
         await self.send_tagged(tag, 'OK',
@@ -916,27 +1030,22 @@ class IMAPSession:
 
     async def _handle_delete(self, tag, msg, username, password,
                              display_from, board):
-        """Process a delete command."""
-        # Need password for deletion
         if not password:
             await self.send_tagged(tag, 'NO',
                                    'Delete requires identity: set From to username#password')
             return
 
-        # Find target message via In-Reply-To
         target_msgid = (msg.get('In-Reply-To') or '').strip()
         if not target_msgid:
-            # Try References (last one)
             refs = (msg.get('References') or '').strip()
             if refs:
                 target_msgid = refs.split()[-1].strip()
 
         if not target_msgid:
             await self.send_tagged(tag, 'NO',
-                                   'Delete: no target message. Reply to the post you want to delete.')
+                                   'Delete: no target. Reply to the post you want to delete.')
             return
 
-        # Find the target message
         result = self.store.find_message_by_id(target_msgid)
         if not result:
             await self.send_tagged(tag, 'NO',
@@ -944,22 +1053,16 @@ class IMAPSession:
             return
 
         target_board, target_msg = result
-
-        # Check identity: does our tripcode match the target's From?
         target_from = target_msg.get('From', '')
         target_identity = extract_display_identity(target_from)
         my_identity = display_from
 
         if target_identity != my_identity:
-            # Auth failed! Post an "auth failed" notice to the board
-            log.warning(f"DELETE auth failed: {my_identity} tried to delete "
-                        f"post by {target_identity}")
+            log.warning(f"DELETE auth failed: {my_identity} vs {target_identity}")
 
-            # Build an auth-failed message
             fail_msg = email.message.Message()
             fail_msg['From'] = 'SYSTEM!draftbbs'
-            fail_msg['Subject'] = (f'[{target_board}] '
-                                   f'Authentication failed: delete attempt')
+            fail_msg['Subject'] = f'[{target_board}] Authentication failed: delete attempt'
             fail_msg['Date'] = email.utils.formatdate(localtime=True)
             fail_msg['Message-ID'] = generate_message_id()
             fail_msg['In-Reply-To'] = target_msgid
@@ -975,11 +1078,9 @@ class IMAPSession:
             self.store.append_message(target_board, fail_msg)
 
             await self.send_tagged(tag, 'NO',
-                                   'Authentication failed. Identity mismatch. '
-                                   'This attempt has been logged.')
+                                   'Authentication failed. This attempt has been logged.')
             return
 
-        # Auth OK - delete the target
         deleted = self.store.delete_by_message_id(target_board, target_msgid)
         if deleted:
             log.info(f"DELETE by {my_identity}: {target_msgid} from [{target_board}]")
@@ -999,7 +1100,6 @@ class DraftBBSServer:
         self._init_welcome()
 
     def _init_welcome(self):
-        """Create welcome message in 公告 if empty."""
         msgs = self.store.read_messages('公告')
         if msgs:
             return
@@ -1013,40 +1113,27 @@ class DraftBBSServer:
         body = """\
 ═══════════════════════════════════════
         Welcome to Draft BBS
-       「保存草稿即可发帖」
+       保存草稿即可发帖
 ═══════════════════════════════════════
 
-发帖方法:
-  1. 新建邮件 (New Draft / 写邮件)
-  2. From 设为:  你的昵称#你的密码
-     例如: scateu#passw0rd
-  3. Subject 写: [版面] 标题
-     例如: [水区] 今天天气不错
-  4. 写完内容, 保存草稿(Save Draft)即可
+发帖:
+  1. 新建邮件
+  2. From:  昵称#密码  (如 scateu#passw0rd)
+  3. Subject: [版面] 标题  (如 [水区] 今天天气不错)
+  4. 保存草稿 (Save Draft) 即发布
 
-回帖:
-  直接点 Reply, 然后保存草稿
+回帖:  Reply -> 保存草稿
+删帖:  Reply -> 正文写 /delete -> 保存草稿
+       (From 须与原帖一致)
 
-删帖:
-  回复要删的帖子, 正文第一行写 /delete
-  From 必须与原帖相同 (用户名#密码)
+身份标识自动生成:
+  scateu#passw0rd  ->  scateu!C200SBxq
 
-你的身份标识 (tripcode) 会自动生成:
-  scateu#passw0rd -> scateu!C200SBxq
-  同一 昵称+密码 永远生成相同标识
-
-版面列表:
-  [公告]   系统公告
-  [水区]   灌水闲聊
-  [技术]   技术讨论
-  [随机]   随机内容
-
-备份: 用任意IMAP客户端即可同步全站内容
-管理: SSH登录后用 alpine/vim 直接编辑 mbox 文件
+版面: [公告] [水区] [技术] [随机]
 """
         welcome.set_payload(body, charset='utf-8')
         self.store.append_message('公告', welcome)
-        log.info("Created welcome message in 公告")
+        log.info("Created welcome message")
 
     async def handle_client(self, reader, writer):
         session = IMAPSession(reader, writer, self.store)
@@ -1070,29 +1157,18 @@ def main():
         description='Draft BBS - 4chan over IMAP',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Examples:
-  %(prog)s                          # Default: port 1143, ./bbs_data/
-  %(prog)s -p 143 -d /var/bbs       # Production
-  %(prog)s -b 水区 技术 随机 创意    # Custom boards
-
 Connect with any IMAP email client:
   Host: localhost  Port: 1143
   Username: anything  Password: anything
   Save a draft to post!
         """
     )
-    parser.add_argument('-p', '--port', type=int, default=DEFAULT_PORT,
-                        help=f'IMAP port (default: {DEFAULT_PORT})')
-    parser.add_argument('-H', '--host', default='0.0.0.0',
-                        help='Listen address (default: 0.0.0.0)')
-    parser.add_argument('-d', '--data-dir', default='./bbs_data',
-                        help='Data directory for mbox files (default: ./bbs_data)')
-    parser.add_argument('-b', '--boards', nargs='+', default=DEFAULT_BOARDS,
-                        help=f'Board names (default: {" ".join(DEFAULT_BOARDS)})')
-    parser.add_argument('-v', '--verbose', action='store_true',
-                        help='Verbose logging')
-    parser.add_argument('--salt', default=None,
-                        help='Salt for tripcode (default: $BBS_SALT or "draftbbs2025")')
+    parser.add_argument('-p', '--port', type=int, default=DEFAULT_PORT)
+    parser.add_argument('-H', '--host', default='0.0.0.0')
+    parser.add_argument('-d', '--data-dir', default='./bbs_data')
+    parser.add_argument('-b', '--boards', nargs='+', default=DEFAULT_BOARDS)
+    parser.add_argument('-v', '--verbose', action='store_true')
+    parser.add_argument('--salt', default=None)
 
     args = parser.parse_args()
 
