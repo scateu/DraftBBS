@@ -234,15 +234,20 @@ def get_text_body(msg: email.message.Message) -> str:
 
 
 def build_plain_message(headers: dict, body: str) -> email.message.Message:
-    """Build a text/plain message using MIMEText to avoid double-encoding."""
-    mime = email.mime.text.MIMEText(body, 'plain', 'utf-8')
+    """Build a text/plain message with manually base64-encoded body."""
+    msg = email.message.Message()
+    msg['MIME-Version'] = '1.0'
+    msg['Content-Type'] = 'text/plain; charset="utf-8"'
+    msg['Content-Transfer-Encoding'] = 'base64'
     for key, val in headers.items():
         if key.lower() in ('content-type', 'content-transfer-encoding', 'mime-version'):
             continue
-        if key in mime:
-            del mime[key]
-        mime[key] = val
-    return mime
+        if key in msg:
+            del msg[key]
+        msg[key] = val
+    encoded = base64.b64encode(body.encode('utf-8')).decode('ascii')
+    msg._payload = encoded
+    return msg
 
 
 def is_delete_command(body: str) -> bool:
