@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
 Draft BBS - 4chan over IMAP
-A single-file IMAP server backed by mbox files.
 Save a draft to post. Reply to reply. /delete to delete.
 """
 
@@ -11,6 +10,7 @@ import email
 import email.header
 import email.utils
 import email.policy
+import email.mime.text
 import hashlib
 import base64
 import fcntl
@@ -27,8 +27,6 @@ from typing import Optional
 
 log = logging.getLogger('draftbbs')
 
-# ─── Configuration ───────────────────────────────────────────────────────────
-
 DEFAULT_PORT = 1143
 SALT = os.environ.get('BBS_SALT', 'draftbbs2025')
 DEFAULT_BOARDS = ['公告', '水区', '技术', '随机']
@@ -38,7 +36,6 @@ REPLY_PREFIXES = re.compile(
     r'^(Re|RE|回复|Fwd|FW|转发|Aw|Sv|Vs)\s*[:：]\s*',
     re.IGNORECASE
 )
-
 BOARD_TAG_RE = re.compile(r'\[([^\]]+)\]')
 
 
@@ -55,9 +52,7 @@ def html_to_text(html_str: str) -> str:
     text = re.sub(r'<blockquote[^>]*>', '> ', text, flags=re.IGNORECASE)
     text = re.sub(r'<[^>]+>', '', text)
     text = html_module.unescape(text)
-    lines = []
-    for line in text.splitlines():
-        lines.append(line.strip())
+    lines = [line.strip() for line in text.splitlines()]
     result = []
     blank_count = 0
     for line in lines:
@@ -84,9 +79,14 @@ def parse_from_identity(from_str: str) -> tuple[str, Optional[str]]:
 
 
 def make_tripcode(username: str, password: str) -> str:
+    """URL-safe tripcode: only alphanumeric characters."""
     raw = f"{SALT}||{username}||{password}".encode('utf-8')
     h = hashlib.sha256(raw).digest()
-    return base64.b64encode(h).decode('ascii')[:8]
+    # URL-safe base64, strip padding
+    b64 = base64.urlsafe_b64encode(h).decode('ascii').rstrip('=')
+    # Extra filter: keep only alphanumeric
+    clean = re.sub(r'[^A-Za-z0-9]', '', b64)
+    return clean[:8]
 
 
 def make_display_from(username: str, password: Optional[str]) -> str:
@@ -175,19 +175,27 @@ def get_text_body(msg: email.message.Message) -> str:
     return ''
 
 
-def force_plain_text(msg: email.message.Message) -> email.message.Message:
-    body = get_text_body(msg)
-    new_msg = email.message.Message()
-    preserve = ['From', 'Subject', 'Date', 'Message-ID',
-                'In-Reply-To', 'References']
-    for hdr in preserve:
-        val = msg.get(hdr)
-        if val:
-            new_msg[hdr] = val
-    new_msg.set_payload(body, charset='utf-8')
-    new_msg.set_type('text/plain')
-    new_msg['Content-Transfer-Encoding'] = '8bit'
-    return new_msg
+def build_plain_message(headers: dict, body: str) -> email.message.Message:
+    """Build a proper text/plain message without double-encoding issues.
+
+    Uses MIMEText which correctly handles charset encoding internally.
+    Then we overlay our desired headers.
+    """
+    mime = email.mime.text.MIMEText(body, 'plain', 'utf-8')
+
+    # Remove auto-generated headers we want to control
+    for h in ['MIME-Version', 'Content-Type', 'Content-Transfer-Encoding']:
+        pass  # keep MIMEText's correct ones
+
+    # Set our headers (delete first to avoid duplicates)
+    for key, val in headers.items():
+        if key.lower() in ('content-type', 'content-transfer-encoding', 'mime-version'):
+            continue  # let MIMEText handle these
+        if key in mime:
+            del mime[key]
+        mime[key] = val
+
+    return mime
 
 
 def is_delete_command(body: str) -> bool:
@@ -202,13 +210,10 @@ def is_delete_command(body: str) -> bool:
     return False
 
 
-# ─── Event Bus for cross-session notifications ──────────────────────────────
+# ─── Event Bus ───────────────────────────────────────────────────────────────
 
 class EventBus:
-    """Notify IMAP sessions when a folder's contents change."""
-
     def __init__(self):
-        # folder -> set of IMAPSession
         self._subscribers: dict[str, set] = {}
 
     def subscribe(self, folder: str, session):
@@ -225,8 +230,6 @@ class EventBus:
             self._subscribers[folder].discard(session)
 
     async def notify_change(self, folder: str, source_session=None):
-        """Notify all sessions watching this folder that it changed.
-        source_session is excluded (it already knows)."""
         if folder not in self._subscribers:
             return
         for session in list(self._subscribers[folder]):
@@ -251,7 +254,6 @@ class MboxStore:
             p = self._mbox_path(board)
             if not p.exists():
                 p.touch()
-
         drafts_path = self._mbox_path(DRAFTS_FOLDER)
         if not drafts_path.exists():
             drafts_path.touch()
@@ -290,7 +292,6 @@ class MboxStore:
         path = self._mbox_path(folder)
         if not path.exists():
             return []
-
         results = []
         with _FileLock(self._lock_path(folder)):
             mbox = mailbox.mbox(str(path))
@@ -325,7 +326,6 @@ class MboxStore:
         path = self._mbox_path(folder)
         if not path.exists():
             return False
-
         with _FileLock(self._lock_path(folder)):
             mbox = mailbox.mbox(str(path))
             found = False
@@ -386,36 +386,29 @@ class IMAPReader:
         first_line = await self.reader.readline()
         if not first_line:
             return None
-
         accumulated = first_line
         line = first_line
-
         while True:
             line_str = line.decode('utf-8', errors='replace').rstrip('\r\n')
             m = re.search(r'\{(\d+)(\+?)\}\s*$', line_str)
             if not m:
                 break
-
             literal_size = int(m.group(1))
             is_literal_plus = m.group(2) == '+'
-
             if not is_literal_plus:
                 self.writer.write(b'+ Ready for literal data\r\n')
                 await self.writer.drain()
-
             literal_data = await self.reader.readexactly(literal_size)
             accumulated += literal_data
-
             line = await self.reader.readline()
             if not line:
                 break
             accumulated += line
-
         first_line_str = first_line.decode('utf-8', errors='replace').rstrip('\r\n')
         return (first_line_str, accumulated)
 
 
-# ─── IMAP Protocol Handler ──────────────────────────────────────────────────
+# ─── IMAP Session ────────────────────────────────────────────────────────────
 
 class IMAPSession:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
@@ -427,10 +420,10 @@ class IMAPSession:
         self.state = 'NOT_AUTHENTICATED'
         self.selected_folder: Optional[str] = None
         self._selected_messages: list[dict] = []
-        self._known_count: int = 0  # last EXISTS count we told the client
+        self._known_count: int = 0
         self.peer = writer.get_extra_info('peername')
         self._idle_event: Optional[asyncio.Event] = None
-        self._folder_dirty = False  # set by event bus
+        self._folder_dirty = False
 
     async def run(self):
         log.info(f"Connection from {self.peer}")
@@ -456,35 +449,26 @@ class IMAPSession:
                 pass
 
     async def on_folder_changed(self, folder: str):
-        """Called by EventBus when folder contents changed."""
         if self.selected_folder == folder:
             self._folder_dirty = True
-            # Wake up IDLE if waiting
             if self._idle_event:
                 self._idle_event.set()
 
     async def _sync_folder(self):
-        """Re-read folder and send EXISTS/EXPUNGE updates to client."""
         if not self.selected_folder:
             return
-
         new_messages = self.store.read_messages(self.selected_folder)
         new_count = len(new_messages)
         old_count = self._known_count
 
         if new_count != old_count:
-            # For simplicity: if count decreased, send EXPUNGE for removed
-            # positions (from high to low). If increased, send EXISTS.
             if new_count < old_count:
-                # Determine which were removed by comparing Message-IDs
                 old_ids = [m['msg'].get('Message-ID', '') for m in self._selected_messages]
                 new_ids = set(m['msg'].get('Message-ID', '') for m in new_messages)
-
-                # Send EXPUNGE from highest seq to lowest to keep numbers stable
                 expunged = []
                 for i, mid in enumerate(old_ids):
                     if mid not in new_ids:
-                        expunged.append(i + 1)  # 1-based seq
+                        expunged.append(i + 1)
                 for seq in reversed(sorted(expunged)):
                     await self.send(f'* {seq} EXPUNGE')
 
@@ -492,9 +476,7 @@ class IMAPSession:
             self._selected_messages = new_messages
             self._known_count = new_count
             self._folder_dirty = False
-
         elif self._folder_dirty:
-            # Count same but content may differ, refresh anyway
             self._selected_messages = new_messages
             self._folder_dirty = False
 
@@ -534,15 +516,11 @@ class IMAPSession:
         else:
             await self.send_tagged(tag, 'BAD', f'Unknown command {cmd}')
 
-    # ─── IMAP Commands ───────────────────────────────────────────────────
-
     async def cmd_CAPABILITY(self, tag, args, line, full_data):
-        await self.send_untagged('CAPABILITY',
-                                 'IMAP4rev1 LITERAL+ IDLE NAMESPACE')
+        await self.send_untagged('CAPABILITY', 'IMAP4rev1 LITERAL+ IDLE NAMESPACE')
         await self.send_tagged(tag, 'OK', 'CAPABILITY completed')
 
     async def cmd_NOOP(self, tag, args, line, full_data):
-        # Push any pending updates
         if self.selected_folder:
             await self._sync_folder()
         await self.send_tagged(tag, 'OK', 'NOOP completed')
@@ -575,14 +553,13 @@ class IMAPSession:
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
-
         folders = self.store.list_folders()
         for f in folders:
             if f == DRAFTS_FOLDER:
                 await self.send(f'* LIST (\\Drafts \\NoInferiors) "/" "{f}"')
             else:
                 await self.send(f'* LIST (\\NoInferiors) "/" "{f}"')
-        await self.send(f'* LIST (\\NoInferiors) "/" "INBOX"')
+        await self.send('* LIST (\\NoInferiors) "/" "INBOX"')
         await self.send_tagged(tag, 'OK', 'LIST completed')
 
     async def cmd_LSUB(self, tag, args, line, full_data):
@@ -592,7 +569,7 @@ class IMAPSession:
         folders = self.store.list_folders()
         for f in folders:
             await self.send(f'* LSUB () "/" "{f}"')
-        await self.send(f'* LSUB () "/" "INBOX"')
+        await self.send('* LSUB () "/" "INBOX"')
         await self.send_tagged(tag, 'OK', 'LSUB completed')
 
     async def cmd_SUBSCRIBE(self, tag, args, line, full_data):
@@ -605,17 +582,14 @@ class IMAPSession:
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
-
         m = re.match(r'"?([^"]*)"?\s*\(([^)]+)\)', args)
         if not m:
             await self.send_tagged(tag, 'BAD', 'Invalid STATUS arguments')
             return
-
         folder_name = m.group(1)
         items_str = m.group(2).upper()
         folder = self._resolve_folder(folder_name)
         count = self.store.count_messages(folder)
-
         parts = []
         if 'MESSAGES' in items_str:
             parts.append(f'MESSAGES {count}')
@@ -627,7 +601,6 @@ class IMAPSession:
             parts.append(f'UIDNEXT {count + 1}')
         if 'UIDVALIDITY' in items_str:
             parts.append('UIDVALIDITY 1')
-
         await self.send(f'* STATUS "{folder_name}" ({" ".join(parts)})')
         await self.send_tagged(tag, 'OK', 'STATUS completed')
 
@@ -652,14 +625,11 @@ class IMAPSession:
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
-
-        # Unsubscribe from old folder
         if self.selected_folder:
             self.store.events.unsubscribe(self.selected_folder, self)
 
         folder_name = args.strip().strip('"')
         folder = self._resolve_folder(folder_name)
-
         if folder != DRAFTS_FOLDER and folder not in self.store.boards:
             self.store.ensure_board(folder)
 
@@ -668,19 +638,15 @@ class IMAPSession:
         self._known_count = len(self._selected_messages)
         self._folder_dirty = False
         self.state = 'SELECTED'
-
-        # Subscribe to changes
         self.store.events.subscribe(folder, self)
 
         count = self._known_count
-
         await self.send(f'* {count} EXISTS')
         await self.send('* 0 RECENT')
         await self.send('* OK [UIDVALIDITY 1]')
         await self.send(f'* OK [UIDNEXT {count + 1}]')
         await self.send('* FLAGS (\\Seen)')
         await self.send('* OK [PERMANENTFLAGS ()]')
-
         mode = 'READ-ONLY' if readonly else 'READ-WRITE'
         await self.send_tagged(tag, 'OK', f'[{mode}] SELECT completed')
 
@@ -702,15 +668,12 @@ class IMAPSession:
         if self.state != 'SELECTED':
             await self.send_tagged(tag, 'NO', 'No mailbox selected')
             return
-
         self._selected_messages = self.store.read_messages(self.selected_folder)
         self._known_count = len(self._selected_messages)
-
         m = re.match(r'(\S+)\s+(.*)', args, re.DOTALL)
         if not m:
             await self.send_tagged(tag, 'BAD', 'Invalid FETCH arguments')
             return
-
         seq_str = m.group(1)
         items_str = m.group(2).strip()
         indices = self._parse_sequence_set(seq_str, is_uid=False)
@@ -720,12 +683,10 @@ class IMAPSession:
         if self.state != 'SELECTED':
             await self.send_tagged(tag, 'NO', 'No mailbox selected')
             return
-
         parts = args.split(None, 1)
         if not parts:
             await self.send_tagged(tag, 'BAD', 'Invalid UID command')
             return
-
         subcmd = parts[0].upper()
         subargs = parts[1] if len(parts) > 1 else ''
 
@@ -778,10 +739,8 @@ class IMAPSession:
 
             if is_uid or 'UID' in items_upper:
                 resp_parts.append(f'UID {uid}')
-
             if 'FLAGS' in items_upper:
                 resp_parts.append('FLAGS (\\Seen)')
-
             if 'INTERNALDATE' in items_upper:
                 date = msg.get('Date', '')
                 try:
@@ -790,16 +749,13 @@ class IMAPSession:
                 except Exception:
                     idate = '01-Jan-2025 00:00:00 +0000'
                 resp_parts.append(f'INTERNALDATE "{idate}"')
-
             if 'RFC822.SIZE' in items_upper:
                 resp_parts.append(f'RFC822.SIZE {len(raw)}')
-
             if 'ENVELOPE' in items_upper:
                 resp_parts.append(f'ENVELOPE {self._make_envelope(msg)}')
 
             hf_match = re.search(
-                r'BODY(?:\.PEEK)?\[HEADER\.FIELDS\s*\(([^)]+)\)\]',
-                items_upper
+                r'BODY(?:\.PEEK)?\[HEADER\.FIELDS\s*\(([^)]+)\)\]', items_upper
             )
             if hf_match:
                 fields = hf_match.group(1).split()
@@ -814,25 +770,23 @@ class IMAPSession:
                     r'(BODY(?:\.PEEK)?\[HEADER\.FIELDS\s*\([^)]+\)\])',
                     items_str, re.IGNORECASE
                 )
-                field_key = orig_match.group(1) if orig_match else f'BODY[HEADER.FIELDS ({hf_match.group(1)})]'
+                field_key = orig_match.group(1) if orig_match else \
+                    f'BODY[HEADER.FIELDS ({hf_match.group(1)})]'
                 field_key = field_key.replace('.PEEK', '').replace('.peek', '')
                 trailing_literal = (field_key, header_bytes)
-
             elif re.search(r'BODY(?:\.PEEK)?\[HEADER\]', items_upper):
                 sep_idx = raw.find(b'\r\n\r\n')
                 if sep_idx == -1:
                     sep_idx = raw.find(b'\n\n')
                 if sep_idx >= 0:
-                    header_bytes = raw[:sep_idx + 2]
+                    header_bytes = raw[:sep_idx + 4]
                 else:
                     header_bytes = raw
                 trailing_literal = ('BODY[HEADER]', header_bytes)
-
             elif re.search(r'BODY(?:\.PEEK)?\[\]', items_upper) or \
                  re.search(r'\bRFC822\b(?!\.)', items_upper):
                 key = 'BODY[]' if 'BODY' in items_upper else 'RFC822'
                 trailing_literal = (key, raw)
-
             elif re.search(r'BODY(?:\.PEEK)?\[TEXT\]', items_upper):
                 sep_idx = raw.find(b'\r\n\r\n')
                 if sep_idx == -1:
@@ -886,7 +840,6 @@ class IMAPSession:
 
         from_l = addr_list(msg.get('From', ''))
         to_l = addr_list(msg.get('To', ''))
-
         return (f'({date} {subject} {from_l} {from_l} {from_l} '
                 f'{to_l} NIL NIL {irt} {mid})')
 
@@ -897,7 +850,8 @@ class IMAPSession:
         payload = msg.get_payload(decode=True) or b''
         size = len(payload)
         lines = len(payload.split(b'\n'))
-        return f'("{maintype}" "{subtype}" ("charset" "{charset}") NIL NIL "8bit" {size} {lines})'
+        return (f'("{maintype}" "{subtype}" ("charset" "{charset}") '
+                f'NIL NIL "8bit" {size} {lines})')
 
     async def _do_search(self, tag, criteria, is_uid=False):
         msgs = self._selected_messages
@@ -912,7 +866,6 @@ class IMAPSession:
         total = len(self._selected_messages)
         if total == 0:
             return []
-
         indices = set()
         for part in seq_str.split(','):
             part = part.strip()
@@ -953,73 +906,55 @@ class IMAPSession:
         if self.state == 'NOT_AUTHENTICATED':
             await self.send_tagged(tag, 'NO', 'Not authenticated')
             return
-
         m = re.match(r'"?([^"]*)"?\s*', args)
         if not m:
             await self.send_tagged(tag, 'BAD', 'Invalid APPEND arguments')
             return
-
         target_folder_raw = m.group(1)
-
         first_line_bytes = (line + '\r\n').encode('utf-8')
         remaining = full_data[len(first_line_bytes):]
         msg_data = remaining.rstrip(b'\r\n')
-
         if not msg_data:
             await self.send_tagged(tag, 'BAD', 'Empty message')
             return
-
         await self._process_incoming(tag, target_folder_raw, msg_data)
 
     async def cmd_IDLE(self, tag, args, line, full_data):
-        """IDLE: wait for changes, push updates."""
         await self.send('+ idling')
-
         self._idle_event = asyncio.Event()
-
         try:
             while True:
-                # Wait for either: client sends DONE, or folder changes
                 read_task = asyncio.create_task(self.raw_reader.readline())
                 idle_task = asyncio.create_task(self._idle_event.wait())
-
                 done, pending = await asyncio.wait(
                     {read_task, idle_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-
                 for task in pending:
                     task.cancel()
                     try:
                         await task
                     except (asyncio.CancelledError, Exception):
                         pass
-
                 if read_task in done:
                     data = read_task.result()
                     if not data or data.strip().upper() == b'DONE':
                         break
-
                 if idle_task in done:
-                    # Folder changed, push updates
                     self._idle_event.clear()
                     if self.selected_folder:
                         await self._sync_folder()
-
         finally:
             self._idle_event = None
-
-        # Final sync before completing
         if self.selected_folder:
             await self._sync_folder()
-
         await self.send_tagged(tag, 'OK', 'IDLE terminated')
 
     async def cmd_STORE(self, tag, args, line, full_data):
-        await self.send_tagged(tag, 'NO', 'Flag changes not permitted on this BBS')
+        await self.send_tagged(tag, 'NO', 'Flag changes not permitted')
 
     async def cmd_EXPUNGE(self, tag, args, line, full_data):
-        await self.send_tagged(tag, 'NO', 'Direct deletion not permitted. Use /delete command.')
+        await self.send_tagged(tag, 'NO', 'Use /delete command')
 
     async def cmd_COPY(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'COPY not permitted')
@@ -1038,7 +973,7 @@ class IMAPSession:
     async def cmd_RENAME(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Folder rename not permitted')
 
-    # ─── Message Processing Logic ────────────────────────────────────────
+    # ─── Message Processing ──────────────────────────────────────────────
 
     async def _process_incoming(self, tag, target_folder_raw, msg_data: bytes):
         try:
@@ -1061,7 +996,6 @@ class IMAPSession:
             return
 
         self.store.ensure_board(board)
-
         body = get_text_body(msg)
 
         if is_delete_command(body):
@@ -1069,43 +1003,33 @@ class IMAPSession:
                                       display_from, board)
             return
 
-        # ── Normal post or reply ──
-        new_msg = force_plain_text(msg)
+        # ── Build clean plain-text message ──
+        headers = {}
+        headers['From'] = display_from
 
-        # Overwrite From
-        if 'From' in new_msg:
-            del new_msg['From']
-        new_msg['From'] = display_from
+        # Re-encode subject properly for MIME
+        headers['Subject'] = msg.get('Subject', '')
 
-        # Replace Message-ID for privacy
-        if 'Message-ID' in new_msg:
-            del new_msg['Message-ID']
-        new_msg['Message-ID'] = generate_message_id()
+        headers['Date'] = msg.get('Date') or email.utils.formatdate(localtime=True)
+        headers['Message-ID'] = generate_message_id()
 
-        if not new_msg.get('Date'):
-            new_msg['Date'] = email.utils.formatdate(localtime=True)
+        if msg.get('In-Reply-To'):
+            headers['In-Reply-To'] = msg['In-Reply-To']
+        if msg.get('References'):
+            headers['References'] = msg['References']
 
-        # Remove privacy-leaking headers
-        for hdr in ['X-Mozilla-Draft-Info', 'X-Identity-Key', 'Fcc',
-                     'User-Agent', 'X-Mailer']:
-            if hdr in new_msg:
-                del new_msg[hdr]
+        new_msg = build_plain_message(headers, body)
 
         self.store.append_message(board, new_msg)
-
         log.info(f"POST by {display_from} to [{board}]: {subject}")
-
-        # Notify all sessions watching this board
         await self.store.events.notify_change(board, source_session=self)
-
-        await self.send_tagged(tag, 'OK',
-                               f'[APPENDUID 1 1] Posted to [{board}]')
+        await self.send_tagged(tag, 'OK', f'[APPENDUID 1 1] Posted to [{board}]')
 
     async def _handle_delete(self, tag, msg, username, password,
                              display_from, board):
         if not password:
             await self.send_tagged(tag, 'NO',
-                                   'Delete requires identity: set From to username#password')
+                                   'Delete requires identity: From = username#password')
             return
 
         target_msgid = (msg.get('In-Reply-To') or '').strip()
@@ -1116,13 +1040,12 @@ class IMAPSession:
 
         if not target_msgid:
             await self.send_tagged(tag, 'NO',
-                                   'Delete: no target. Reply to the post you want to delete.')
+                                   'Reply to the post you want to delete.')
             return
 
         result = self.store.find_message_by_id(target_msgid)
         if not result:
-            await self.send_tagged(tag, 'NO',
-                                   f'Message {target_msgid} not found')
+            await self.send_tagged(tag, 'NO', f'Message {target_msgid} not found')
             return
 
         target_board, target_msg = result
@@ -1133,43 +1056,34 @@ class IMAPSession:
         if target_identity != my_identity:
             log.warning(f"DELETE auth failed: {my_identity} vs {target_identity}")
 
-            fail_msg = email.message.Message()
-            fail_msg['From'] = 'SYSTEM!draftbbs'
-            fail_msg['Subject'] = f'[{target_board}] Authentication failed: delete attempt'
-            fail_msg['Date'] = email.utils.formatdate(localtime=True)
-            fail_msg['Message-ID'] = generate_message_id()
-            fail_msg['In-Reply-To'] = target_msgid
-
+            fail_headers = {
+                'From': 'SYSTEM!draftbbs',
+                'Subject': f'[{target_board}] Auth failed: delete attempt',
+                'Date': email.utils.formatdate(localtime=True),
+                'Message-ID': generate_message_id(),
+                'In-Reply-To': target_msgid,
+            }
             fail_body = (
                 f"Authentication failed for delete request.\n"
                 f"Attempted by: {my_identity}\n"
                 f"Target post by: {target_identity}\n"
                 f"Target Message-ID: {target_msgid}\n"
             )
-            fail_msg.set_payload(fail_body, charset='utf-8')
-
+            fail_msg = build_plain_message(fail_headers, fail_body)
             self.store.append_message(target_board, fail_msg)
             await self.store.events.notify_change(target_board, source_session=self)
-
-            await self.send_tagged(tag, 'NO',
-                                   'Authentication failed. This attempt has been logged.')
+            await self.send_tagged(tag, 'NO', 'Auth failed. Attempt logged.')
             return
 
         deleted = self.store.delete_by_message_id(target_board, target_msgid)
         if deleted:
             log.info(f"DELETE by {my_identity}: {target_msgid} from [{target_board}]")
-
-            # Notify all sessions watching the affected board
             await self.store.events.notify_change(target_board, source_session=self)
-
-            # If WE are also watching that board, sync ourselves too
             if self.selected_folder == target_board:
                 await self._sync_folder()
-
-            await self.send_tagged(tag, 'OK',
-                                   f'Message deleted from [{target_board}]')
+            await self.send_tagged(tag, 'OK', f'Deleted from [{target_board}]')
         else:
-            await self.send_tagged(tag, 'NO', 'Message not found for deletion')
+            await self.send_tagged(tag, 'NO', 'Message not found')
 
 
 # ─── Server ─────────────────────────────────────────────────────────────────
@@ -1186,12 +1100,12 @@ class DraftBBSServer:
         if msgs:
             return
 
-        welcome = email.message.Message()
-        welcome['From'] = 'SysOp!SYSTEM'
-        welcome['Subject'] = '[公告] Welcome to Draft BBS'
-        welcome['Date'] = email.utils.formatdate(localtime=True)
-        welcome['Message-ID'] = '<welcome@draftbbs>'
-
+        headers = {
+            'From': 'SysOp!SYSTEM',
+            'Subject': '[公告] Welcome to Draft BBS',
+            'Date': email.utils.formatdate(localtime=True),
+            'Message-ID': '<welcome@draftbbs>',
+        }
         body = """\
 ═══════════════════════════════════════
         Welcome to Draft BBS
@@ -1213,7 +1127,7 @@ class DraftBBSServer:
 
 版面: [公告] [水区] [技术] [随机]
 """
-        welcome.set_payload(body, charset='utf-8')
+        welcome = build_plain_message(headers, body)
         self.store.append_message('公告', welcome)
         log.info("Created welcome message")
 
@@ -1229,7 +1143,6 @@ class DraftBBSServer:
         log.info(f'Draft BBS listening on {addrs}')
         log.info(f'Data directory: {self.store.data_dir}')
         log.info(f'Boards: {", ".join(self.store.boards)}')
-
         async with server:
             await server.serve_forever()
 
