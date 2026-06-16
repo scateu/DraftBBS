@@ -473,8 +473,6 @@ class IMAPSession:
         self.store = store
         self.state = 'NOT_AUTHENTICATED'
         self.selected_folder: Optional[str] = None
-        self._selected_messages: list[dict] = []
-        self._known_count: int = 0
         self.peer = writer.get_extra_info('peername')
         self._idle_event: Optional[asyncio.Event] = None
         self._folder_dirty = False
@@ -772,8 +770,6 @@ class IMAPSession:
         subargs = parts[1] if len(parts) > 1 else ''
 
         if subcmd == 'FETCH':
-            self._selected_messages = self.store.read_messages(self.selected_folder)
-            self._known_count = len(self._selected_messages)
             m = re.match(r'(\S+)\s+(.*)', subargs, re.DOTALL)
             if not m:
                 await self.send_tagged(tag, 'BAD', 'Invalid UID FETCH arguments')
@@ -783,8 +779,6 @@ class IMAPSession:
             indices = self._parse_sequence_set(seq_str, is_uid=True)
             await self._do_fetch(tag, indices, items_str, is_uid=True)
         elif subcmd == 'SEARCH':
-            self._selected_messages = self.store.read_messages(self.selected_folder)
-            self._known_count = len(self._selected_messages)
             await self._do_search(tag, subargs, is_uid=True)
         elif subcmd == 'STORE':
             await self.send_tagged(tag, 'NO', 'Flag changes not permitted')
