@@ -349,7 +349,9 @@ class MboxStore:
             mbox = mailbox.mbox(str(path))
             try:
                 for i, (key, msg) in enumerate(mbox.items()):
-                    raw = msg.as_bytes()
+                    raw = msg.as_bytes(unixfrom=False)
+                    # Normalize to CRLF for IMAP
+                    raw = raw.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
                     results.append({
                         'uid': i + 1,
                         'seq': i + 1,
