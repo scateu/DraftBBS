@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Draft BBS - 4chan over IMAP
+Folder names use IMAP Modified UTF-7 encoding (RFC 3501 Section 5.1.3)
 Save a draft to post. Reply to reply. /delete to delete.
 """
 
@@ -37,6 +38,65 @@ REPLY_PREFIXES = re.compile(
     re.IGNORECASE
 )
 BOARD_TAG_RE = re.compile(r'\[([^\]]+)\]')
+
+
+# ─── IMAP Modified UTF-7 encoding (RFC 3501 Section 5.1.3) ──────────────────
+
+def imap_utf7_encode(s: str) -> str:
+    """Encode a unicode string to IMAP Modified UTF-7.
+    Printable ASCII (0x20-0x7e) except '&' pass through.
+    '&' becomes '&-'. Non-ASCII uses &<modified-base64>- with ',' instead of '/'.
+    """
+    result = []
+    non_ascii_buf = []
+
+    def flush_non_ascii():
+        if not non_ascii_buf:
+            return
+        utf16 = ''.join(non_ascii_buf).encode('utf-16-be')
+        b64 = base64.b64encode(utf16).decode('ascii')
+        b64 = b64.replace('/', ',').rstrip('=')
+        result.append('&')
+        result.append(b64)
+        result.append('-')
+        non_ascii_buf.clear()
+
+    for ch in s:
+        if ch == '&':
+            flush_non_ascii()
+            result.append('&-')
+        elif 0x20 <= ord(ch) <= 0x7e:
+            flush_non_ascii()
+            result.append(ch)
+        else:
+            non_ascii_buf.append(ch)
+
+    flush_non_ascii()
+    return ''.join(result)
+
+
+def imap_utf7_decode(s: str) -> str:
+    """Decode IMAP Modified UTF-7 back to unicode string."""
+    result = []
+    i = 0
+    while i < len(s):
+        if s[i] == '&':
+            if i + 1 < len(s) and s[i + 1] == '-':
+                result.append('&')
+                i += 2
+            else:
+                j = s.index('-', i + 1)
+                b64_mod = s[i + 1:j]
+                b64_std = b64_mod.replace(',', '/')
+                pad = (4 - len(b64_std) % 4) % 4
+                b64_std += '=' * pad
+                utf16 = base64.b64decode(b64_std)
+                result.append(utf16.decode('utf-16-be'))
+                i = j + 1
+        else:
+            result.append(s[i])
+            i += 1
+    return ''.join(result)
 
 
 # ─── HTML to Plain Text ─────────────────────────────────────────────────────
@@ -79,12 +139,10 @@ def parse_from_identity(from_str: str) -> tuple[str, Optional[str]]:
 
 
 def make_tripcode(username: str, password: str) -> str:
-    """URL-safe tripcode: only alphanumeric characters."""
+    """URL-safe tripcode: alphanumeric only, 8 chars."""
     raw = f"{SALT}||{username}||{password}".encode('utf-8')
     h = hashlib.sha256(raw).digest()
-    # URL-safe base64, strip padding
     b64 = base64.urlsafe_b64encode(h).decode('ascii').rstrip('=')
-    # Extra filter: keep only alphanumeric
     clean = re.sub(r'[^A-Za-z0-9]', '', b64)
     return clean[:8]
 
@@ -176,25 +234,14 @@ def get_text_body(msg: email.message.Message) -> str:
 
 
 def build_plain_message(headers: dict, body: str) -> email.message.Message:
-    """Build a proper text/plain message without double-encoding issues.
-
-    Uses MIMEText which correctly handles charset encoding internally.
-    Then we overlay our desired headers.
-    """
+    """Build a text/plain message using MIMEText to avoid double-encoding."""
     mime = email.mime.text.MIMEText(body, 'plain', 'utf-8')
-
-    # Remove auto-generated headers we want to control
-    for h in ['MIME-Version', 'Content-Type', 'Content-Transfer-Encoding']:
-        pass  # keep MIMEText's correct ones
-
-    # Set our headers (delete first to avoid duplicates)
     for key, val in headers.items():
         if key.lower() in ('content-type', 'content-transfer-encoding', 'mime-version'):
-            continue  # let MIMEText handle these
+            continue
         if key in mime:
             del mime[key]
         mime[key] = val
-
     return mime
 
 
@@ -425,6 +472,17 @@ class IMAPSession:
         self._idle_event: Optional[asyncio.Event] = None
         self._folder_dirty = False
 
+    def _encode_folder(self, name: str) -> str:
+        """Encode folder name for IMAP wire protocol using Modified UTF-7."""
+        return imap_utf7_encode(name)
+
+    def _decode_folder(self, encoded: str) -> str:
+        """Decode folder name from IMAP wire protocol."""
+        try:
+            return imap_utf7_decode(encoded)
+        except Exception:
+            return encoded
+
     async def run(self):
         log.info(f"Connection from {self.peer}")
         await self.send_untagged('OK', 'Draft BBS ready - save a draft to post!')
@@ -555,10 +613,11 @@ class IMAPSession:
             return
         folders = self.store.list_folders()
         for f in folders:
+            enc = self._encode_folder(f)
             if f == DRAFTS_FOLDER:
-                await self.send(f'* LIST (\\Drafts \\NoInferiors) "/" "{f}"')
+                await self.send(f'* LIST (\\Drafts \\NoInferiors) "/" "{enc}"')
             else:
-                await self.send(f'* LIST (\\NoInferiors) "/" "{f}"')
+                await self.send(f'* LIST (\\NoInferiors) "/" "{enc}"')
         await self.send('* LIST (\\NoInferiors) "/" "INBOX"')
         await self.send_tagged(tag, 'OK', 'LIST completed')
 
@@ -568,7 +627,8 @@ class IMAPSession:
             return
         folders = self.store.list_folders()
         for f in folders:
-            await self.send(f'* LSUB () "/" "{f}"')
+            enc = self._encode_folder(f)
+            await self.send(f'* LSUB () "/" "{enc}"')
         await self.send('* LSUB () "/" "INBOX"')
         await self.send_tagged(tag, 'OK', 'LSUB completed')
 
@@ -586,9 +646,9 @@ class IMAPSession:
         if not m:
             await self.send_tagged(tag, 'BAD', 'Invalid STATUS arguments')
             return
-        folder_name = m.group(1)
+        folder_encoded = m.group(1)
         items_str = m.group(2).upper()
-        folder = self._resolve_folder(folder_name)
+        folder = self._resolve_folder(folder_encoded)
         count = self.store.count_messages(folder)
         parts = []
         if 'MESSAGES' in items_str:
@@ -601,19 +661,33 @@ class IMAPSession:
             parts.append(f'UIDNEXT {count + 1}')
         if 'UIDVALIDITY' in items_str:
             parts.append('UIDVALIDITY 1')
-        await self.send(f'* STATUS "{folder_name}" ({" ".join(parts)})')
+        await self.send(f'* STATUS "{folder_encoded}" ({" ".join(parts)})')
         await self.send_tagged(tag, 'OK', 'STATUS completed')
 
     def _resolve_folder(self, name: str) -> str:
-        if name.upper() == 'INBOX':
+        """Resolve wire-format folder name to internal name.
+        Accepts both raw UTF-8 and Modified UTF-7 encoded names.
+        """
+        decoded = self._decode_folder(name)
+
+        if decoded.upper() == 'INBOX':
             return '公告'
+
+        # Exact match
         for f in self.store.list_folders():
+            if f == decoded:
+                return f
             if f == name:
                 return f
+
+        # Case-insensitive
         for f in self.store.list_folders():
+            if f.lower() == decoded.lower():
+                return f
             if f.lower() == name.lower():
                 return f
-        return name
+
+        return decoded
 
     async def cmd_SELECT(self, tag, args, line, full_data):
         await self._select_folder(tag, args, readonly=False)
@@ -963,9 +1037,10 @@ class IMAPSession:
         await self.send_tagged(tag, 'NO', 'MOVE not permitted')
 
     async def cmd_CREATE(self, tag, args, line, full_data):
-        folder = args.strip().strip('"')
+        folder_encoded = args.strip().strip('"')
+        folder = self._decode_folder(folder_encoded)
         self.store.ensure_board(folder)
-        await self.send_tagged(tag, 'OK', f'Board "{folder}" created')
+        await self.send_tagged(tag, 'OK', 'Board created')
 
     async def cmd_DELETE(self, tag, args, line, full_data):
         await self.send_tagged(tag, 'NO', 'Folder deletion not permitted')
@@ -991,8 +1066,7 @@ class IMAPSession:
 
         if not board:
             await self.send_tagged(tag, 'NO',
-                                   'No board tag found in Subject. '
-                                   'Use e.g. [水区] in your subject.')
+                                   'No board tag found. Use [board] in Subject.')
             return
 
         self.store.ensure_board(board)
@@ -1003,15 +1077,12 @@ class IMAPSession:
                                       display_from, board)
             return
 
-        # ── Build clean plain-text message ──
-        headers = {}
-        headers['From'] = display_from
-
-        # Re-encode subject properly for MIME
-        headers['Subject'] = msg.get('Subject', '')
-
-        headers['Date'] = msg.get('Date') or email.utils.formatdate(localtime=True)
-        headers['Message-ID'] = generate_message_id()
+        headers = {
+            'From': display_from,
+            'Subject': msg.get('Subject', ''),
+            'Date': msg.get('Date') or email.utils.formatdate(localtime=True),
+            'Message-ID': generate_message_id(),
+        }
 
         if msg.get('In-Reply-To'):
             headers['In-Reply-To'] = msg['In-Reply-To']
@@ -1102,31 +1173,31 @@ class DraftBBSServer:
 
         headers = {
             'From': 'SysOp!SYSTEM',
-            'Subject': '[公告] Welcome to Draft BBS',
+            'Subject': '=?utf-8?B?W+WFrOWRil0gV2VsY29tZSB0byBEcmFmdCBCQlM=?=',
             'Date': email.utils.formatdate(localtime=True),
             'Message-ID': '<welcome@draftbbs>',
         }
-        body = """\
-═══════════════════════════════════════
-        Welcome to Draft BBS
-       保存草稿即可发帖
-═══════════════════════════════════════
-
-发帖:
-  1. 新建邮件
-  2. From:  昵称#密码  (如 scateu#passw0rd)
-  3. Subject: [版面] 标题  (如 [水区] 今天天气不错)
-  4. 保存草稿 (Save Draft) 即发布
-
-回帖:  Reply -> 保存草稿
-删帖:  Reply -> 正文写 /delete -> 保存草稿
-       (From 须与原帖一致)
-
-身份标识自动生成:
-  scateu#passw0rd  ->  scateu!C200SBxq
-
-版面: [公告] [水区] [技术] [随机]
-"""
+        body = (
+            "==========================================\n"
+            "       Welcome to Draft BBS\n"
+            "      Save a Draft to Post!\n"
+            "==========================================\n"
+            "\n"
+            "How to post:\n"
+            "  1. Compose a new message\n"
+            "  2. From:  nickname#password  (e.g. scateu#passw0rd)\n"
+            "  3. Subject: [board] title  (e.g. [water] nice weather)\n"
+            "  4. Save as Draft -> published!\n"
+            "\n"
+            "Reply:  Reply to a post -> Save Draft\n"
+            "Delete: Reply -> body = /delete -> Save Draft\n"
+            "        (From must match original post)\n"
+            "\n"
+            "Identity is auto-generated:\n"
+            "  scateu#passw0rd  ->  scateu!C200SBxq\n"
+            "\n"
+            "Boards: [公告] [水区] [技术] [随机]\n"
+        )
         welcome = build_plain_message(headers, body)
         self.store.append_message('公告', welcome)
         log.info("Created welcome message")
