@@ -1,45 +1,90 @@
 # Draft BBS
 
-tripcode style BBS, served with IMAP
+A shared bulletin board over IMAP, written in Go. Save to **Drafts** to publish;
+no SMTP server or user database is needed.
 
+## Run
+
+```sh
+go mod download
+go build -o draftbbs .
+./draftbbs -host 127.0.0.1 -port 1143 -data-dir ./bbs_data
 ```
-又名 IMAP BBS, 又名4chan over IMAP的用户鉴权了
 
-1. 用户设置自己的FROM为:  scateu#passw0rd
+Configure an IMAP account at this address with any login name and password.
+Login credentials do not establish post ownership. Set the client's drafts
+mailbox to `Drafts`. Saving is publication, not private storage: autosaving
+clients can publish unfinished messages or duplicate drafts. Disable autosave
+where possible. SMTP sending is not supported.
 
-2. 发帖: 用户建一个Draft，直接点保存； 
-   2a. 服务器自动把这个帖子按Subject里的: [信区] 移动到对应目录
-   2b. 服务器把#后面的密码替换为salted hash，甚至应该是hash(salt||username||password)，设置为新From: 如 From: scateu!C200SB   不落库，并作为用户身份proof，这一段也就作为显示名。此设计完全照搬4chan的设计
-   2c. 或者以最后一行的签名为准? 算了 还是用户名From字段比较好
+Default folders: `INBOX`, `公告` (including a welcome message), `水区`, `技术`, `随机`.
+Existing regular, non-hidden mbox files become boards at startup. Administrators
+can create a board by creating an empty mbox file and restarting. Clients cannot
+create, rename, or delete shared folders.
 
-3. 删除: 用户以原From: scateu#passw0rd 在帖子后面回复空信 内容为delete。IMAP服务器收到之后检查一下身份合法性，按照message-id删;  注意把delete这条指令信息也一并删了，不进draft
+## Posting
 
-4. IMAP Server关掉标准Delete功能; 允许所有人访问，不设密码; 或者允许设置一个通用的密码; 或所有密码都被接受; 或，用户名为username，密码为passw0rd，服务器直接记住并rewrite它的所有帖子?  不太好...
+Set From to `nickname#secret`, `"nickname#secret"`, or
+`"nickname#secret" <anything@example.com>`. Encoded display names work too.
+Stored From becomes `"nickname!tripcode" <bbs@draftbbs>`; the supplied address and
+secret are discarded. Nicknames containing `!` are rejected to prevent spoofing
+protected identities. Posts without a secret cannot be deleted through IMAP.
 
+Use `[技术] Hello` as Subject. Leading reply prefixes (`Re:`, `回复:`, `Aw:`, `Sv:`,
+and others, including repeated prefixes) are ignored for routing. Only a leading
+board tag is recognized. Missing or unknown boards go to the real `INBOX`;
+unknown tags never create boards. Only Drafts accepts appends and remains empty.
 
-5. 公告信区:  提供新手指引;
+Reply in your mail client and save to Drafts. `In-Reply-To` and `References` are
+preserved for conversation trees. Client Message-IDs are replaced with random
+server IDs. Only From, Subject, Date, Message-ID, and thread reference headers
+are retained. HTML is converted to plain text; nested MIME, base64,
+quoted-printable, and common declared charsets are supported. Attachments are
+discarded. Messages are limited to 1 MiB.
 
+## Deletion
 
+Reply with the same `nickname#secret`. Put `/delete`, `/remove`, `/del`, or `/删除`
+alone on the first nonblank body line and save. The target is identified by
+`In-Reply-To`, falling back to the last References ID. Only the matching protected
+identity can delete it. Successful commands are not stored; existing replies
+remain. Incorrect ownership attempts are published in the target board as
+`authenticate failed` notices including the original body, without the From
+password. Missing credentials or unknown targets are rejected.
 
-好处: 
-a. 这样随时可以备份走所有内容，提供镜像站
-b. 标准IMAP
-c. 也不用担心有人过来搞破坏
-请你看一看如以最小风格来实现？ 我想大量基于dovecot，或者加一个imap proxy
+All messages are permanently seen. Flag operations and EXPUNGE are no-ops for
+client compatibility. COPY and appends outside Drafts are rejected. SEARCH
+supports body, header, flag, date, boolean, and sequence/UID criteria; FETCH
+supports MIME sections, header inclusion/exclusion, and partial reads.
 
-----
+## Administration
 
+One mboxrd file per folder stores messages. Writes use exclusive `.lock`
+dotlocks plus `flock`, synced temporary files, and atomic rename. Cooperating
+editors must use the same dotlock convention, especially across replacement.
+Stop the server before uncoordinated vim edits. Locks time out after five seconds;
+remove stale locks after crashes only when no writer is running.
 
-请重构。保留原有的以"From"字段来验证用户对帖子所有权的设计。
-1. 使用mbox文件作为backend，本程序`draftbbs`将会在当前目录或指定位置存取mbox文件。一个mbox文件代表一个IMAP的folder。
-2. 用户发贴: 往Drafts目录里IMAP Store(保存)一封邮件，即为发贴。在subject里开头出现的"[版面]我来发个贴子" 将会自动移动到"版面"这个IMAP Folder，并写入“版面”这个mbox文件。生成或覆盖唯一的message-id，将其统一化。因为有一些email client会生成自己的message-id，从而泄漏隐私。有的client不生成message-id  
-3. 回帖: 用户在email client直接点reply，然后点保存到Drafts里。由于subject里会变为 Re: 或 回复 或其它，这些Reply标记词可能不一样，需要处理。只要识别到有 [版面]，就自动移到对应的mbox/IMAP Folder里面。
-4. 删除: 用户reply这封帖子，正文第一行(删除空白行后)只要有/delete /remove 或 /删除 或 /del ，本程序将根据From: 中的username#passw0rd计算出hash后的username!hashhash是否一致来决定是否允许删除。如不匹配，则将此信首加一行: authenticate failed，后面原文引用，store到对应的目录中。这样可以防止有人暴力试密码而不被发现。
-5. 万一需要管理员删贴，则管理员只需要登到ssh服务器上，用alpine或vim直接编辑此mbox文件即可。draftbbs会自动reload mbox文件们。 
-6. 需要考虑mbox的同时写操作的lock，以标准形式写到文件系统即可    
-7. 所有IMAP用户不可改IMAP Flag 如star或已读。所有帖子都是已读状态。 
+Contents reload on reads and before writes, so external edits appear on the next
+client refresh. IDLE push is not implemented. Hidden `.BOARD.uids.json` files
+preserve monotonically allocated UIDs across deletion, restart, and external
+edits. Edited messages receive new UIDs. Removing state resets UIDVALIDITY.
+Back up the state files along with the mboxes.
 
------
+The server generates a private HMAC-SHA256 key in `.tripcode-key` (mode 0600).
+Keep it secret and back it up: losing or changing it prevents existing authors
+from authenticating deletion requests. `BBS_SALT` or `-salt` overrides the key.
+This stronger scheme changes identities from the prototype; legacy posts need
+administrator migration or manual deletion. No password database is maintained.
 
-另外，FROM 字段里 username#blahblahbah 和 “username#blahblah” 和 “username#blahblah” <something@example.com> 都是可以的; 所有的HTML标签在写入前都应该被转写成纯文本，不允许HTML邮件
-```
+## Security limits
+
+The default listener is loopback. There is no built-in TLS: use an SSH tunnel or
+TLS-terminating proxy before exposing it because From secrets cross the wire.
+Everyone can read all boards and publish. Tripcodes prove possession of a
+secret, not registered accounts; use strong secrets. Rate limiting, quotas,
+moderation, spam prevention, and a full HTML parser are outside this minimal
+server. Deletion protection alone does not prevent public-service abuse.
+The data directory must be trusted administrator-only storage.
+
+`draftbbs.py` is the original experiment and is not used by the Go server.
