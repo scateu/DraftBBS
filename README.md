@@ -22,7 +22,7 @@ IMAP 登录名和密码任意，所有人访问同一组版面。登录凭据不
 Alpine 可以显式选择 LOGIN：
 
 ```text
-{localhost:1143/notls/auth=LOGIN/user=bbs}INBOX
+{localhost:1143/notls/auth=LOGIN/user=bbs}Express
 ```
 
 将 `localhost` 替换为实际服务器地址，或者使用本地 SSH 隧道的地址。
@@ -36,35 +36,35 @@ Alpine 可以显式选择 LOGIN：
 `disable-these-authenticators` 中加入 `PLAIN`。这个设置也会影响其他账号。
 服务器保留 PLAIN 供其他客户端使用。LOGIN 只是 Base64 编码，不是加密。
 
-### 为什么未知版面的帖子写入了 INBOX，却在 Alpine 中看不到？
+### 未知版面的帖子在哪里？
 
-`INBOX` 是 IMAP 标准的特殊收件箱名称，但仍是一个正常、可选择的邮箱。
-标题 `[NewBoard] ...` 在 NewBoard 不存在时会转入 BBS 服务器的 `INBOX`，
-对应磁盘文件 `bbs_data/INBOX`；不会自动创建 NewBoard。
-
-Alpine 界面里的简写 `INBOX` 通常指向它配置的主收件箱，不一定是 BBS 的
-INBOX。仅添加 BBS 文件夹集合，不一定会改变主收件箱的位置。
-如果在磁盘中看到了帖子，请先用 Alpine 的 **G（Goto Folder）** 打开完整路径：
+标题 `[NewBoard] ...` 在 NewBoard 不存在时会转入 `Express` 版面，
+对应磁盘文件 `bbs_data/Express`；不会自动创建 NewBoard。
+无标签的新帖也进入 Express。它不是 Alpine 的特殊 INBOX，避免与原邮箱混淆。
+在 Alpine 中用 **G（Goto Folder）** 打开完整路径：
 
 ```text
-{localhost:1143/notls/auth=LOGIN/user=bbs}INBOX
+{localhost:1143/notls/auth=LOGIN/user=bbs}Express
 ```
 
-若 BBS 就是主账号，可以将 Alpine 的 `inbox-path` 设置为上述完整路径。
-若还要保留原邮箱，可在 `incoming-folders` 中另加一个有明确名称的入口：
+也可在 `incoming-folders` 中另加一个有明确名称的入口：
 
 ```text
-incoming-folders=BBS-INBOX {localhost:1143/notls/auth=LOGIN/user=bbs}INBOX
+incoming-folders=BBS-Express {localhost:1143/notls/auth=LOGIN/user=bbs}Express
 ```
 
-按需启用 `enable-incoming-folders`，再从 incoming folders 中进入 BBS-INBOX。
-不要把原邮箱的 INBOX 和 BBS 的 INBOX 混为一谈。如果完整路径仍看不到帖子，
+按需启用 `enable-incoming-folders`，再从 incoming folders 中进入 BBS-Express。
+如果完整路径仍看不到帖子，
 请核对连接的主机、端口，以及该服务器进程实际使用的 `-data-dir`。
+
+服务器保留标准 INBOX，但它不再作为默认或兜底版面。升级前已转入
+`bbs_data/INBOX` 的帖子保持原位，不自动迁移；仍可通过完整 INBOX 路径读取。
 
 ## 发帖与回复
 
-默认版面为 `公告`、`水区`、`技术`、`随机`，另有兜底收件箱 `INBOX` 和
-始终为空的发布入口 `Drafts`。公告版面首次启动时生成使用指南。
+默认版面为 `公告`、`水区`、`技术`、`随机` 和兜底版面 `Express`，另有标准
+`INBOX` 和始终为空的发布入口 `Drafts`。公告版面首次启动时生成使用指南。
+新版默认指南介绍 Express；已有公告内容不会被自动覆盖。
 
 1. 新建邮件，将 From 设置为 `昵称#密码`。
 2. 标题写为 `[技术] 我的帖子` 等，以已有版面名称开头。
@@ -92,7 +92,7 @@ Re: 回复: [技术] 测试
 ```
 
 没有版面标签的回复，如果能通过线程引用找到父帖，则继承父帖所在版面。
-其他没有标签或标签指向未知版面的帖子进入 INBOX，不自动创建版面。
+其他没有标签或标签指向未知版面的帖子进入 Express，不自动创建版面。
 支持 UTF-8、GB2312/GBK、Big5 等编码的标题，保存时统一为 UTF-8。
 
 `In-Reply-To` 和 `References` 保留，供客户端组织回复树。客户端提供的
@@ -146,7 +146,7 @@ touch bbs_data/NewBoard
 ```
 
 重启服务器后即可使用 `[NewBoard]` 发帖。客户端不能创建、重命名或删除版面。
-新建版面不会把之前已经转入 INBOX 的帖子自动迁走。
+新建版面不会把之前已经转入 Express（或旧版本 INBOX）的帖子自动迁走。
 
 写入使用排他 `.lock` dotlock 和 `flock`，再通过临时文件同步、原子重命名落盘。
 外部编辑器应遵守相同的 dotlock 约定，尤其是在替换文件时。

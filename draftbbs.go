@@ -46,6 +46,7 @@ var (
 	salt          = envOr("BBS_SALT", "")
 	defaultBoards = []string{"公告", "水区", "技术", "随机"}
 	draftsFolder  = "Drafts"
+	fallbackBoard = "Express"
 )
 
 func envOr(key, fallback string) string {
@@ -1020,7 +1021,7 @@ func (m *BBSMailbox) CreateMessage(flags []string, date time.Time, body imap.Lit
 		}
 	}
 	if !known {
-		board = "INBOX"
+		board = fallbackBoard
 	}
 	textBody := getTextBody(parsed)
 
@@ -1158,10 +1159,12 @@ Identity examples / 身份示例:
   scateu#passw0rd  ->  scateu!C200SBxq  (can delete own posts / 可删帖)
   scateu           ->  scateu            (anonymous / 匿名，不可删帖)
 
-Boards / 版面: [公告] [水区] [技术] [随机]
+Boards / 版面: [公告] [水区] [技术] [随机] [Express]
   Use [boardname] in Subject to post to any board.
   在标题中使用 [版面名] 即可发到对应版面。
-  Unknown or missing board tags go to INBOX. / 无版面标签或未知版面转入 INBOX。
+  Unknown or missing board tags go to Express. / 无版面标签或未知版面转入 Express。
+  Unknown board names are not auto-created. / 未知版面不会自动创建。
+  Replies without tags inherit the parent's board when found. / 无标签回复优先继承父帖版面。
 `
 	welcome := buildMessage(headers, body)
 	if err := store.AppendMessage("公告", welcome); err != nil {

@@ -112,7 +112,7 @@ func (s *MboxStore) initialize(boards []string) error {
 			boards = append(boards, entry.Name())
 		}
 	}
-	boards = append([]string{"INBOX"}, boards...)
+	boards = append([]string{"INBOX", fallbackBoard}, boards...)
 	for _, board := range boards {
 		if !validBoard(board) {
 			return fmt.Errorf("invalid board: %q", board)
