@@ -35,6 +35,7 @@ import (
 	"github.com/emersion/go-imap/server"
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/textproto"
+	"github.com/emersion/go-sasl"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/transform"
 )
@@ -350,6 +351,7 @@ type MboxStore struct {
 	subs     map[string][]chan struct{}
 	states   map[string]*mailboxState
 	initErr  error
+	updates  chan backend.Update
 }
 
 func NewMboxStore(dataDir string, boards []string) *MboxStore {
@@ -499,7 +501,13 @@ func normalizeCRLF(data []byte) []byte {
 }
 
 func decodeHeader(s string) string {
-	dec := new(mime.WordDecoder)
+	dec := &mime.WordDecoder{CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
+		encoding, err := htmlindex.Get(charset)
+		if err != nil {
+			return nil, err
+		}
+		return transform.NewReader(input, encoding.NewDecoder()), nil
+	}}
 	result, err := dec.DecodeHeader(s)
 	if err != nil {
 		return s
@@ -702,6 +710,8 @@ type BBSBackend struct {
 	store *MboxStore
 }
 
+func (b *BBSBackend) Updates() <-chan backend.Update { return b.store.updates }
+
 func (b *BBSBackend) Login(_ *imap.ConnInfo, username, password string) (backend.User, error) {
 	return &BBSUser{store: b.store}, nil
 }
@@ -733,7 +743,7 @@ func (u *BBSUser) GetMailbox(name string) (backend.Mailbox, error) {
 	if !found {
 		return nil, fmt.Errorf("mailbox does not exist")
 	}
-	return &BBSMailbox{name: name, realName: real, store: u.store}, nil
+	return &BBSMailbox{name: real, store: u.store}, nil
 }
 
 func (u *BBSUser) CreateMailbox(name string) error {
@@ -825,6 +835,12 @@ func (m *BBSMailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error
 func (m *BBSMailbox) SetSubscribed(subscribed bool) error { return nil }
 
 func (m *BBSMailbox) Check() error { return nil }
+
+func (m *BBSMailbox) Poll() error {
+	m.store.mu.Lock()
+	defer m.store.mu.Unlock()
+	return m.store.refresh(m.folder())
+}
 
 func (m *BBSMailbox) ListMessages(uid bool, seqSet *imap.SeqSet, items []imap.FetchItem, ch chan<- *imap.Message) error {
 	defer close(ch)
@@ -991,6 +1007,11 @@ func (m *BBSMailbox) CreateMessage(flags []string, date time.Time, body imap.Lit
 
 	subject := decodeHeader(parsed.Header.Get("Subject"))
 	board := detectBoard(subject)
+	if board == "" {
+		if parentBoard, parent := m.store.FindMessageByID(replyTarget(parsed.Header)); parent != nil {
+			board = parentBoard
+		}
+	}
 
 	known := false
 	for _, folder := range m.store.ListFolders() {
@@ -1009,7 +1030,7 @@ func (m *BBSMailbox) CreateMessage(flags []string, date time.Time, body imap.Lit
 
 	headers := map[string]string{
 		"From":       (&mail.Address{Name: displayFrom, Address: "bbs@draftbbs"}).String(),
-		"Subject":    parsed.Header.Get("Subject"),
+		"Subject":    encodeSubject(subject),
 		"Date":       parsed.Header.Get("Date"),
 		"Message-ID": generateMessageID(),
 	}
@@ -1036,14 +1057,7 @@ func (m *BBSMailbox) handleDelete(parsed *mail.Message, password, displayFrom, o
 		return fmt.Errorf("delete requires identity: set From to username#password")
 	}
 
-	targetMsgID := strings.TrimSpace(parsed.Header.Get("In-Reply-To"))
-	if targetMsgID == "" {
-		refs := strings.TrimSpace(parsed.Header.Get("References"))
-		if refs != "" {
-			parts := strings.Fields(refs)
-			targetMsgID = parts[len(parts)-1]
-		}
-	}
+	targetMsgID := replyTarget(parsed.Header)
 	if targetMsgID == "" {
 		return fmt.Errorf("reply to the post you want to delete")
 	}
@@ -1072,6 +1086,17 @@ func (m *BBSMailbox) handleDelete(parsed *mail.Message, password, displayFrom, o
 	}
 
 	return m.store.DeleteByMessageID(targetBoard, targetMsgID, myIdentity)
+}
+
+func replyTarget(header mail.Header) string {
+	if target := strings.TrimSpace(header.Get("In-Reply-To")); target != "" {
+		return target
+	}
+	refs := strings.Fields(header.Get("References"))
+	if len(refs) > 0 {
+		return refs[len(refs)-1]
+	}
+	return ""
 }
 
 func (m *BBSMailbox) UpdateMessagesFlags(uid bool, seqSet *imap.SeqSet, op imap.FlagsOp, flags []string) error {
@@ -1170,11 +1195,15 @@ func main() {
 		}
 	}
 	initWelcome(store)
+	store.updates = make(chan backend.Update, 256)
 
 	be := &BBSBackend{store: store}
 	s := server.New(be)
-	s.Addr = fmt.Sprintf("%s:%d", *host, *port)
+	s.Addr = net.JoinHostPort(*host, fmt.Sprint(*port))
 	s.AllowInsecureAuth = true
+	s.EnableAuth("LOGIN", func(conn server.Conn) sasl.Server {
+		return &loginAuthenticator{conn: conn}
+	})
 	s.MaxLiteralSize = 1 << 20
 
 	log.Printf("Draft BBS listening on %s", s.Addr)

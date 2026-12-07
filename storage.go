@@ -214,7 +214,12 @@ func (s *MboxStore) refresh(board string) error {
 		return err
 	}
 	defer unlock()
-	return s.reloadLocked(board)
+	previous := append([]*MboxMessage(nil), s.messages[board]...)
+	if err := s.reloadLocked(board); err != nil {
+		return err
+	}
+	s.publishChanges(board, previous)
+	return nil
 }
 
 func (s *MboxStore) change(board string, mutate func() error) error {
@@ -223,16 +228,23 @@ func (s *MboxStore) change(board string, mutate func() error) error {
 		return err
 	}
 	defer unlock()
+	beforeReload := append([]*MboxMessage(nil), s.messages[board]...)
 	if err := s.reloadLocked(board); err != nil {
 		return err
 	}
+	s.publishChanges(board, beforeReload)
+	previous := append([]*MboxMessage(nil), s.messages[board]...)
 	if err := mutate(); err != nil {
 		return err
 	}
 	if err := s.saveMbox(board); err != nil {
 		return err
 	}
-	return s.reloadLocked(board)
+	if err := s.reloadLocked(board); err != nil {
+		return err
+	}
+	s.publishChanges(board, previous)
+	return nil
 }
 
 func (s *MboxStore) uidStatus(board string) (uint32, uint32, error) {
